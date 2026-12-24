@@ -88,7 +88,7 @@ class LLMEngine:
         profiler = self.step_profiler
         if profiler is None:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
-            self.scheduler.postprocess(seqs, token_ids, is_prefill)
+            self.scheduler.postprocess(seqs, token_ids)
         else:
             stats = profiler.current
             phase = "prefill" if is_prefill else "decode"
@@ -97,7 +97,7 @@ class LLMEngine:
             with profiler.span(phase):
                 token_ids = self.model_runner.call("run", seqs, is_prefill)
             with profiler.span("postprocess"):
-                self.scheduler.postprocess(seqs, token_ids, is_prefill)
+                self.scheduler.postprocess(seqs, token_ids)
         if self.request_metrics is not None:
             self.request_metrics.observe(seqs, perf_counter_ns())
         if profiler is not None:

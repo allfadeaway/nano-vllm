@@ -15,6 +15,17 @@ WORKLOADS = {
 }
 
 
+def add_prefill_arguments(parser):
+    parser.add_argument("--prefill-mode", choices=("legacy", "interleaved"), default="legacy")
+    parser.add_argument("--prefill-chunk-size", type=int)
+    parser.add_argument("--max-prefill-tokens-per-step", type=int)
+
+
+def prefill_options(args):
+    return {"prefill_mode": args.prefill_mode, "prefill_chunk_size": args.prefill_chunk_size,
+            "max_prefill_tokens_per_step": args.max_prefill_tokens_per_step}
+
+
 @dataclass
 class BenchmarkRequest:
     workload: str
@@ -52,6 +63,7 @@ def parse_args(argv=None):
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    add_prefill_arguments(parser)
     parser.add_argument("--profile-steps", action="store_true", help="collect batch, queue, and KV statistics")
     parser.add_argument("--profile-cpu", action="store_true", help="time step phases on the host")
     parser.add_argument("--profile-cuda", action="store_true", help="time rank-zero CUDA stream intervals")
@@ -188,7 +200,8 @@ def main():
     engine = LLM(str(args.model), enforce_eager=not args.cuda_graph,
                  max_model_len=args.max_model_len, max_num_batched_tokens=args.max_num_batched_tokens,
                  max_num_seqs=args.max_num_seqs, gpu_memory_utilization=args.gpu_memory_utilization,
-                 tensor_parallel_size=args.tensor_parallel_size, profile_nvtx=args.profile_nvtx)
+                 tensor_parallel_size=args.tensor_parallel_size, profile_nvtx=args.profile_nvtx,
+                 **prefill_options(args))
     for _ in range(args.warmup):
         run_trial(engine, args, warmup_seeds.getrandbits(63), None)
     trials = []

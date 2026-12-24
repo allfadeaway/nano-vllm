@@ -3,6 +3,7 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
+from time import sleep
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
@@ -81,6 +82,9 @@ class ModelRunner:
 
     def write_shm(self, method_name, *args):
         assert self.world_size > 1 and self.rank == 0
+        # A Prefill chunk without sampling can return before workers read the mailbox.
+        while any(event.is_set() for event in self.event):
+            sleep(0.0001)
         data = pickle.dumps([method_name, *args])
         n = len(data)
         self.shm.buf[0:4] = n.to_bytes(4, "little")
@@ -199,9 +203,14 @@ class ModelRunner:
         return temperatures
 
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+    def run_model(self, input_ids, positions, is_prefill, logit_rows, has_samples):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+            hidden = self.model(input_ids, positions)
+            if not has_samples:
+                return None
+            if logit_rows is not None:
+                hidden = hidden.index_select(0, logit_rows)
+            return self.model.compute_logits(hidden)
         else:
             bs = input_ids.size(0)
             context = get_context()
@@ -217,28 +226,54 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        prepare = self.prepare_prefill if is_prefill else self.prepare_decode
+    def prepare_run(self, seqs, is_prefill):
+        if is_prefill:
+            input_ids, positions = self.prepare_prefill(seqs)
+            samples, token_rows = [], []
+            offset = 0
+            for index, seq in enumerate(seqs):
+                offset += seq.num_scheduled_tokens
+                if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
+                    samples.append(index)
+                    token_rows.append(offset - 1)
+            logit_rows = (torch.tensor(token_rows, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+                          if token_rows else None)
+        else:
+            input_ids, positions = self.prepare_decode(seqs)
+            samples = list(range(len(seqs)))
+            logit_rows = None
+        temperatures = self.prepare_sample([seqs[i] for i in samples]) if self.rank == 0 and samples else None
+        return input_ids, positions, samples, logit_rows, temperatures
+
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None] | None:
+        sampled_ids = []
         if self.step_profiler is None:
-            input_ids, positions = prepare(seqs)
-            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-            logits = self.run_model(input_ids, positions, is_prefill)
-            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+            input_ids, positions, samples, logit_rows, temperatures = self.prepare_run(seqs, is_prefill)
+            logits = self.run_model(input_ids, positions, is_prefill, logit_rows, bool(samples))
+            if temperatures is not None:
+                sampled_ids = self.sampler(logits, temperatures).tolist()
         else:
             profiler = self.step_profiler
             profiler.current["execution"] = (
                 "eager" if is_prefill or self.enforce_eager or len(seqs) > 512 else "cuda_graph"
             )
             with profiler.span("input_prepare", gpu=True):
-                input_ids, positions = prepare(seqs)
-                temperatures = self.prepare_sample(seqs)
+                input_ids, positions, samples, logit_rows, temperatures = self.prepare_run(seqs, is_prefill)
             with profiler.span("forward", gpu=True):
-                logits = self.run_model(input_ids, positions, is_prefill)
-            with profiler.span("sampling", gpu=True):
-                sampled = self.sampler(logits, temperatures)
-            with profiler.span("materialize"):
-                token_ids = sampled.tolist()
+                logits = self.run_model(input_ids, positions, is_prefill, logit_rows, bool(samples))
+            if temperatures is not None:
+                with profiler.span("sampling", gpu=True):
+                    sampled = self.sampler(logits, temperatures)
+                with profiler.span("materialize"):
+                    sampled_ids = sampled.tolist()
         reset_context()
+        if self.rank != 0:
+            return None
+        if len(sampled_ids) == len(seqs):
+            return sampled_ids
+        token_ids = [None] * len(seqs)
+        for index, token_id in zip(samples, sampled_ids, strict=True):
+            token_ids[index] = token_id
         return token_ids
 
     @torch.inference_mode()

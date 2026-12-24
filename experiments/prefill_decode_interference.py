@@ -10,6 +10,8 @@ from random import Random
 from statistics import median
 from time import perf_counter_ns
 
+from bench import add_prefill_arguments, prefill_options
+
 
 A_INPUT = 128
 A_OUTPUT = 512
@@ -46,18 +48,21 @@ def run_case(engine, prompt_a, prompt_b=None):
     if rows[0]["output_tokens"] != A_OUTPUT or request_a.finish_ns is None:
         raise RuntimeError("A did not complete all 512 output tokens")
     step_rows = steps.rows(origin_ns)
-    prefill = None
+    event = None
     if prompt_b is not None:
         if inserted_at is None or len(rows) != 2 or rows[1]["output_tokens"] != 1:
             raise RuntimeError("B was not inserted or did not complete")
-        prefill = step_rows[inserted_at]
-        if (prefill["phase"], prefill["input_tokens"], prefill["output_tokens"]) != ("prefill", B_INPUT, 1):
-            raise RuntimeError("B's first step did not run its full Prefill")
-        token_100, token_101 = request_a.token_times_ns[INSERT_AFTER - 1:INSERT_AFTER + 1]
         b = list(requests.requests.values())[1]
-        if b.finish_ns is None or not token_100 < b.finish_ns < token_101:
-            raise RuntimeError("B's Prefill did not fall between A's tokens 100 and 101")
-    return rows[0]["itl_ms"], prefill
+        if b.finish_ns is None or b.enqueue_ns < request_a.token_times_ns[INSERT_AFTER - 1]:
+            raise RuntimeError("B did not complete after A's token 100")
+        prefill = [step for step in step_rows[inserted_at:] if step["start_ms"] <= rows[1]["finish_ms"]
+                   and step.get("prefill_input_tokens", step["input_tokens"] if step["phase"] == "prefill" else 0)]
+        if sum(step.get("prefill_input_tokens", step["input_tokens"]) for step in prefill) != B_INPUT:
+            raise RuntimeError("B did not execute exactly 2048 Prefill tokens")
+        times = request_a.token_times_ns
+        indices = [i for i in range(len(times) - 1) if times[i] < b.finish_ns and times[i + 1] > b.enqueue_ns]
+        event = {"b_ttft_ms": rows[1]["ttft_ms"], "b_prefill_steps": prefill, "itl_indices": indices}
+    return rows[0]["itl_ms"], event
 
 
 def plot_itl(path, curves):
@@ -65,20 +70,20 @@ def plot_itl(path, curves):
 
     tokens = range(2, A_OUTPUT + 1)
     fig, (full, zoom) = plt.subplots(2, 1, figsize=(10, 7), layout="constrained")
-    for ax, window in ((full, slice(None)), (zoom, slice(88, 111))):
+    for ax, window in ((full, slice(None)), (zoom, slice(88, 124))):
         visible_tokens = tokens[window]
         for label, repeats, color in zip(("A only", "A + B"), curves, ("#3267a8", "#c43b27")):
             for itl in repeats:
                 ax.plot(visible_tokens, itl[window], color=color, alpha=0.16, linewidth=0.8)
             medians = [median(values) for values in zip(*repeats)]
             ax.plot(visible_tokens, medians[window], color=color, label=label)
-        ax.axvline(INSERT_AFTER + 1, color="0.4", linestyle="--", linewidth=0.9, label="B Prefill interval")
+        ax.axvline(INSERT_AFTER + 1, color="0.4", linestyle="--", linewidth=0.9, label="First ITL after B arrives")
         ax.set_ylabel("A ITL (ms)")
         ax.grid(alpha=0.2)
     full.set_title("Prefill interference with A's Decode")
     full.set_xlim(2, A_OUTPUT)
     full.legend()
-    zoom.set_xlim(90, 112)
+    zoom.set_xlim(90, 125)
     zoom.set_xlabel("A output token index (interval ends at this token)")
     fig.savefig(path, dpi=160)
     plt.close(fig)
@@ -90,6 +95,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("results/prefill-decode-interference"))
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--repeats", type=int, default=3, help="measured pairs after one warm-up pair")
+    add_prefill_arguments(parser)
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
@@ -99,7 +105,8 @@ def main():
     from nanovllm.benchmark_report import metadata, write_csv
 
     engine = LLM(str(args.model.expanduser().resolve()), max_model_len=4096,
-                 max_num_batched_tokens=4096, max_num_seqs=8, gpu_memory_utilization=0.75)
+                 max_num_batched_tokens=4096, max_num_seqs=8, gpu_memory_utilization=0.75,
+                 **prefill_options(args))
     rng = Random(args.seed)
     vocab_size = engine.config.hf_config.vocab_size
     curves = ([], [])
@@ -115,19 +122,26 @@ def main():
         if repeat == 0:
             continue
         baseline, _ = cases[False]
-        interference, b_prefill = cases[True]
+        interference, event = cases[True]
         curves[0].append(baseline)
         curves[1].append(interference)
         target = INSERT_AFTER - 1  # ITL[0] ends at token 2.
+        indices = event.pop("itl_indices")
+        baseline_peak = max(baseline[i] for i in indices)
+        interference_peak = max(interference[i] for i in indices)
         pairs.append({"repeat": repeat, "trial_seed": seed, "a_only_ms": baseline[target],
                       "a_plus_b_ms": interference[target], "extra_ms": interference[target] - baseline[target],
-                      "b_prefill_step": b_prefill})
+                      "a_only_window_peak_ms": baseline_peak, "a_plus_b_window_peak_ms": interference_peak,
+                      "window_peak_extra_ms": interference_peak - baseline_peak,
+                      "affected_interval_ends": [i + 2 for i in indices], **event})
         samples.extend({"repeat": repeat, "a_token": token, "a_only_ms": alone, "a_plus_b_ms": injected}
                        for token, (alone, injected) in enumerate(zip(baseline, interference), start=2))
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_csv(args.output_dir / "a_itl.csv", samples)
-    medians = {key: median(pair[key] for pair in pairs) for key in ("a_only_ms", "a_plus_b_ms", "extra_ms")}
+    metrics = ("a_only_ms", "a_plus_b_ms", "extra_ms", "a_only_window_peak_ms", "a_plus_b_window_peak_ms",
+               "window_peak_extra_ms", "b_ttft_ms")
+    medians = {key: median(pair[key] for pair in pairs) for key in metrics}
     report = {"metadata": metadata(args, engine), "a_tokens": [A_INPUT, A_OUTPUT], "b_tokens": [B_INPUT, 1],
               "injected_after_a_token": INSERT_AFTER, "itl_ends_at_a_token": INSERT_AFTER + 1,
               "median_ms": medians, "pairs": pairs}
