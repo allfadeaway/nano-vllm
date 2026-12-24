@@ -15,6 +15,7 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.step_stats = None
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -43,6 +44,8 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
+                if self.step_stats is not None:
+                    self.record_prefix_reuse(seq, num_cached_blocks)
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -77,6 +80,20 @@ class Scheduler:
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
+        if self.step_stats is not None:
+            self.step_stats["preemptions"] += 1
+
+    def record_prefix_reuse(self, seq, hits):
+        eligible = seq.num_blocks - 1
+        active = self.block_manager.shared_prefix_blocks(seq, hits)
+        scope = "reentry" if seq.num_completion_tokens else "initial"
+        counters = {"allocations": 1, "eligible_requests": int(eligible > 0),
+                    "hit_requests": int(hits > 0), "eligible_blocks": eligible,
+                    "hit_blocks": hits, "active_hit_blocks": active,
+                    "reactivated_hit_blocks": hits - active}
+        for name, value in counters.items():
+            key = f"prefix_{scope}_{name}"
+            self.step_stats[key] = self.step_stats.get(key, 0) + value
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
@@ -86,6 +103,8 @@ class Scheduler:
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
             seq.append_token(token_id)
+            if self.step_stats is not None:
+                self.step_stats["output_tokens"] += 1
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)

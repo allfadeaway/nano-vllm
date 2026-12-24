@@ -22,6 +22,7 @@ class ModelRunner:
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+        self.step_profiler = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -212,10 +213,26 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        prepare = self.prepare_prefill if is_prefill else self.prepare_decode
+        if self.step_profiler is None:
+            input_ids, positions = prepare(seqs)
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            logits = self.run_model(input_ids, positions, is_prefill)
+            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        else:
+            profiler = self.step_profiler
+            profiler.current["execution"] = (
+                "eager" if is_prefill or self.enforce_eager or len(seqs) > 512 else "cuda_graph"
+            )
+            with profiler.span("input_prepare", gpu=True):
+                input_ids, positions = prepare(seqs)
+                temperatures = self.prepare_sample(seqs)
+            with profiler.span("forward", gpu=True):
+                logits = self.run_model(input_ids, positions, is_prefill)
+            with profiler.span("sampling", gpu=True):
+                sampled = self.sampler(logits, temperatures)
+            with profiler.span("materialize"):
+                token_ids = sampled.tolist()
         reset_context()
         return token_ids
 

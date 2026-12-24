@@ -91,6 +91,9 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
         seq.num_cached_tokens = num_cached_blocks * self.block_size
 
+    def shared_prefix_blocks(self, seq: Sequence, num_cached_blocks: int):
+        return sum(self.blocks[block_id].ref_count > 1 for block_id in seq.block_table[:num_cached_blocks])
+
     def deallocate(self, seq: Sequence):
         for block_id in reversed(seq.block_table):
             block = self.blocks[block_id]

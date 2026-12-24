@@ -51,6 +51,10 @@ def parse_args(argv=None):
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    parser.add_argument("--profile-steps", action="store_true", help="collect batch, queue, and KV statistics")
+    parser.add_argument("--profile-cpu", action="store_true", help="time step phases on the host")
+    parser.add_argument("--profile-cuda", action="store_true", help="time rank-zero CUDA stream intervals")
+    parser.add_argument("--output", type=Path, help="write request, step, and summary JSON to this file")
     args = parser.parse_args(argv)
     if args.warmup < 0 or min(args.num_requests, args.repeats, args.max_model_len,
                               args.max_num_batched_tokens, args.max_num_seqs) < 1:
@@ -111,7 +115,7 @@ def drive(engine, requests, sampling_params):
     return start_ns
 
 
-def run_trial(engine, args, seed, metrics):
+def run_trial(engine, args, seed, metrics, steps=None):
     import torch
     from nanovllm import SamplingParams
 
@@ -123,10 +127,12 @@ def run_trial(engine, args, seed, metrics):
               for request in requests]
     torch.manual_seed(seed)
     engine.request_metrics = metrics
+    engine.step_profiler = steps
     try:
         start_ns = drive(engine, requests, params)
     finally:
         engine.request_metrics = None
+        engine.step_profiler = None
     if metrics is None:
         return None
     rows = metrics.rows(start_ns)
@@ -134,7 +140,7 @@ def run_trial(engine, args, seed, metrics):
         raise RuntimeError("benchmark ended with incomplete request metrics")
     for index, (row, request) in enumerate(zip(rows, requests)):
         row.update(request_index=index, workload=request.workload)
-    return rows, metrics.last_finish_ns - start_ns
+    return rows, metrics.last_finish_ns - start_ns, steps.rows(start_ns) if steps is not None else []
 
 
 def main():
@@ -148,6 +154,7 @@ def main():
         raise SystemExit("Benchmark requires a CUDA device for each tensor parallel rank")
     from nanovllm import LLM
     from nanovllm.profiling import RequestMetrics, summarize_requests
+    from nanovllm.step_profiler import StepProfiler
 
     seeds = Random(args.seed)
     torch.manual_seed(seeds.getrandbits(63))
@@ -158,12 +165,21 @@ def main():
                  tensor_parallel_size=args.tensor_parallel_size)
     for _ in range(args.warmup):
         run_trial(engine, args, warmup_seeds.getrandbits(63), None)
+    trials = []
     for repeat in range(args.repeats):
         seed = seeds.getrandbits(63)
-        rows, duration_ns = run_trial(engine, args, seed, RequestMetrics())
-        summary = summarize_requests(rows, duration_ns)
-        print(json.dumps({"repeat": repeat, "trial_seed": seed, "mode": args.mode,
-                          "workload": args.workload, **summary}), flush=True)
+        steps = None
+        if args.profile_steps or args.profile_cpu or args.profile_cuda:
+            steps = StepProfiler(cpu=args.profile_cpu, cuda=args.profile_cuda)
+        requests, duration_ns, step_rows = run_trial(engine, args, seed, RequestMetrics(), steps)
+        summary = {"repeat": repeat, "trial_seed": seed, "mode": args.mode, "workload": args.workload,
+                   **summarize_requests(requests, duration_ns)}
+        print(json.dumps(summary), flush=True)
+        if args.output:
+            trials.append({"summary": summary, "requests": requests, "steps": step_rows})
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(trials, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

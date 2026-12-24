@@ -20,6 +20,7 @@ class LLMEngine:
         config = Config(model, **config_kwargs)
         self.config = config
         self.request_metrics = None
+        self.step_profiler = None
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -51,12 +52,52 @@ class LLMEngine:
             self.request_metrics.enqueue(seq, perf_counter_ns(), arrival_ns)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
+        if self.step_profiler is None:
+            seqs, is_prefill = self.scheduler.schedule()
+            return self._run_step(seqs, is_prefill)
+        profiler = self.step_profiler
+        stats = profiler.begin()
+        self.scheduler.step_stats = stats
+        self.model_runner.step_profiler = profiler
+        try:
+            self._sample_scheduler_state(stats, "before_schedule")
+            with profiler.span("schedule"):
+                seqs, is_prefill = self.scheduler.schedule()
+            self._sample_scheduler_state(stats, "after_schedule")
+            return self._run_step(seqs, is_prefill)
+        finally:
+            profiler.end()
+            self.scheduler.step_stats = None
+            self.model_runner.step_profiler = None
+
+    def _sample_scheduler_state(self, stats, boundary):
+        scheduler = self.scheduler
+        blocks = scheduler.block_manager
+        stats[f"waiting_{boundary}"] = len(scheduler.waiting)
+        stats[f"running_{boundary}"] = len(scheduler.running)
+        stats[f"kv_used_blocks_{boundary}"] = len(blocks.used_block_ids)
+
+    def _run_step(self, seqs, is_prefill):
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        profiler = self.step_profiler
+        if profiler is None:
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        else:
+            stats = profiler.current
+            phase = "prefill" if is_prefill else "decode"
+            stats.update(phase=phase, batch_size=len(seqs), input_tokens=abs(num_tokens),
+                         kv_total_blocks=len(self.scheduler.block_manager.blocks))
+            with profiler.span(phase):
+                token_ids = self.model_runner.call("run", seqs, is_prefill)
+            with profiler.span("postprocess"):
+                self.scheduler.postprocess(seqs, token_ids, is_prefill)
         if self.request_metrics is not None:
             self.request_metrics.observe(seqs, perf_counter_ns())
+        if profiler is not None:
+            self._sample_scheduler_state(profiler.current, "after_postprocess")
+            for boundary in ("before_schedule", "after_schedule", "after_postprocess"):
+                stats[f"kv_utilization_{boundary}"] = stats[f"kv_used_blocks_{boundary}"] / stats["kv_total_blocks"]
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
 

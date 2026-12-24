@@ -1,0 +1,71 @@
+from contextlib import contextmanager
+from time import perf_counter_ns
+
+from nanovllm.profiling import milliseconds
+
+
+class StepProfiler:
+    """Collect rank-zero step statistics and optionally time host and CUDA work."""
+
+    def __init__(self, cpu=False, cuda=False):
+        self.cpu = cpu
+        self.cuda = cuda
+        self.steps = []
+        self.pending = []
+        self.events = []
+        self.current = None
+
+    def begin(self):
+        self.current = {"step": len(self.steps), "rank": 0, "start_ns": perf_counter_ns(),
+                        "preemptions": 0, "output_tokens": 0}
+        return self.current
+
+    @contextmanager
+    def span(self, name, gpu=False):
+        use_events = gpu and self.cuda
+        if use_events:
+            from torch.cuda import Event
+
+            start = self.events.pop() if self.events else Event(enable_timing=True)
+            end = self.events.pop() if self.events else Event(enable_timing=True)
+            start.record()
+        host_start = perf_counter_ns() if self.cpu else None
+        try:
+            yield
+        finally:
+            if self.cpu:
+                self.current[f"{name}_host_ms"] = milliseconds(perf_counter_ns() - host_start)
+            if use_events:
+                end.record()
+                self.pending.append((self.current, f"{name}_gpu_ms", start, end))
+
+    def end(self):
+        if self.cpu:
+            self.current["step_host_ms"] = milliseconds(perf_counter_ns() - self.current["start_ns"])
+        self.steps.append(self.current)
+        self.current = None
+        if len(self.steps) % 32 == 0:
+            self._resolve_events()
+
+    def _resolve_events(self, wait=False):
+        if not self.pending:
+            return
+        last_end = self.pending[-1][3]
+        # All pairs are recorded on the same rank-zero stream.
+        if not last_end.query():
+            if not wait:
+                return
+            last_end.synchronize()
+        for row, key, start, end in self.pending:
+            row[key] = start.elapsed_time(end)
+            self.events.extend((start, end))
+        self.pending.clear()
+
+    def rows(self, origin_ns):
+        self._resolve_events(wait=True)
+        rows = []
+        for step in self.steps:
+            row = dict(step)
+            row["start_ms"] = milliseconds(row.pop("start_ns") - origin_ns)
+            rows.append(row)
+        return rows
