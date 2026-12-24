@@ -45,7 +45,7 @@ outputs[0]["text"]
 
 ## Benchmark
 
-See `bench.py` for benchmark.
+See [Benchmark and Profiling](docs/profiling.md) for reproducible workloads, latency definitions, and profiling commands.
 
 **Test Configuration:**
 - Hardware: RTX 4070 Laptop (8GB)

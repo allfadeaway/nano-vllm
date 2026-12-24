@@ -59,7 +59,8 @@ def parse_args(argv=None):
     parser.add_argument("--torch-profile", type=Path, metavar="TRACE.json", help="export a rank-zero Chrome trace")
     parser.add_argument("--trace-steps", type=int, default=12)
     parser.add_argument("--trace-skip-steps", type=int, default=0)
-    parser.add_argument("--output", type=Path, help="write request, step, and summary JSON to this file")
+    parser.add_argument("--output", type=Path, help="JSON file or CSV directory for results")
+    parser.add_argument("--output-format", choices=("json", "csv"), default="json")
     args = parser.parse_args(argv)
     if args.warmup < 0 or min(args.num_requests, args.repeats, args.max_model_len,
                               args.max_num_batched_tokens, args.max_num_seqs) < 1:
@@ -177,6 +178,7 @@ def main():
     if not torch.cuda.is_available() or torch.cuda.device_count() < args.tensor_parallel_size:
         raise SystemExit("Benchmark requires a CUDA device for each tensor parallel rank")
     from nanovllm import LLM
+    from nanovllm.benchmark_report import metadata, summarize_steps, write_report
     from nanovllm.profiling import RequestMetrics, summarize_requests
     from nanovllm.step_profiler import StepProfiler
 
@@ -204,10 +206,11 @@ def main():
                    **summarize_requests(requests, duration_ns)}
         print(json.dumps(summary), flush=True)
         if args.output:
+            if step_rows:
+                summary["step_diagnostics"] = summarize_steps(step_rows)
             trials.append({"summary": summary, "requests": requests, "steps": step_rows})
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(trials, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_report(args.output, args.output_format, metadata(args, engine), trials)
 
 
 if __name__ == "__main__":
