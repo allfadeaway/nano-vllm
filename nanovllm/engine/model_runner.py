@@ -6,6 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 from time import sleep
 
 from nanovllm.config import Config
+from nanovllm.engine.prefill_graph import PrefillGraph
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
@@ -25,6 +26,7 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.step_profiler = None
+        self.prefill_graph = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -38,6 +40,8 @@ class ModelRunner:
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
+            if config.prefill_mode != "legacy" and config.prefill_graph:
+                self.prefill_graph = PrefillGraph(self.model, config)
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -58,6 +62,7 @@ class ModelRunner:
                 self.shm.unlink()
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
+            self.prefill_graph = None
         torch.cuda.synchronize()
         dist.destroy_process_group()
 
@@ -173,7 +178,7 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1] or self.prefill_graph is not None:
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -209,7 +214,13 @@ class ModelRunner:
     @torch.inference_mode()
     def run_model(self, input_ids, positions, use_varlen, logit_rows, has_samples):
         if use_varlen or self.enforce_eager or input_ids.size(0) > 512:
-            hidden = self.model(input_ids, positions)
+            graph = self.prefill_graph if use_varlen else None
+            if graph is not None and graph.fits(input_ids.size(0), get_context()):
+                hidden = graph.replay(input_ids, positions)
+                if self.step_profiler is not None:
+                    self.step_profiler.current.update(execution="cuda_graph", graph_tokens=graph.capacity)
+            else:
+                hidden = self.model(input_ids, positions)
             if not has_samples:
                 return None
             if logit_rows is not None:

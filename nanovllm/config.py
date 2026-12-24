@@ -18,6 +18,7 @@ class Config:
     num_kvcache_blocks: int = -1
     profile_nvtx: bool = False
     prefill_mode: str = "legacy"
+    prefill_graph: bool = True
     prefill_chunk_size: int | None = None
     max_prefill_tokens_per_step: int | None = None
 

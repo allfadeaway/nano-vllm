@@ -1,8 +1,11 @@
 """Check mixed paged Attention against independent dense causal Attention."""
 
+from types import SimpleNamespace
+
 import torch
 
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.prefill_graph import PrefillGraph
 from nanovllm.engine.sequence import Sequence
 from nanovllm.layers.attention import Attention
 from nanovllm.utils.context import get_context, reset_context
@@ -13,6 +16,7 @@ def main():
     runner = ModelRunner.__new__(ModelRunner)
     runner.block_size = 256
     runner.rank = 0
+    runner.prefill_graph = None
     decode = Sequence(list(range(257)))
     decode.is_prefill = False
     decode.num_cached_tokens, decode.num_scheduled_tokens = 256, 1
@@ -65,6 +69,31 @@ def main():
     torch.testing.assert_close(v_cache[write_slots], v, atol=0, rtol=0)
     print(f"Mixed paged Attention vs dense reference: max abs {(actual - expected).abs().max().item():g}")
     reset_context()
+
+    # Replay the same attention with padding, then reduce the number of rows.
+    config = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=256, max_model_len=512,
+                             max_prefill_tokens_per_step=144, prefill_mode="mixed", kvcache_block_size=256)
+    q = torch.cat(queries)
+    def forward(ids, positions):
+        return attention(q[ids], k[ids], v[ids])
+
+    with torch.device("cuda"):
+        graph = PrefillGraph(forward, config)
+    ids = torch.arange(len(write_slots), device="cuda")
+    for batch, start in (([decode, prefill], 0), ([prefill], 1), ([decode, prefill], 0)):
+        _, positions = runner.prepare_varlen(batch)
+        assert graph.fits(len(ids) - start, get_context())
+        assert not graph.fits(graph.capacity + 1, get_context())
+        slots = write_slots[start:]
+        k_cache[slots] = v_cache[slots] = float("nan")
+        with torch.inference_mode():
+            replay = graph.replay(ids[start:], positions).float()
+        torch.testing.assert_close(replay, expected[start:], atol=0.01, rtol=0.03)
+        torch.testing.assert_close(k_cache[write_slots], k, atol=0, rtol=0)
+        torch.testing.assert_close(v_cache[write_slots], v, atol=0, rtol=0)
+        assert k_cache[-1].isnan().all() and v_cache[-1].isnan().all()
+        reset_context()
+    print("Padded CUDA graph replay matches dense attention and preserves KV slots")
 
 
 if __name__ == "__main__":

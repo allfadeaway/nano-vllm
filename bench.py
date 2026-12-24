@@ -17,12 +17,15 @@ WORKLOADS = {
 
 def add_prefill_arguments(parser):
     parser.add_argument("--prefill-mode", choices=("legacy", "interleaved", "mixed"), default="legacy")
+    parser.add_argument("--no-prefill-graph", dest="prefill_graph", action="store_false",
+                        help="disable chunk graph replay while keeping Decode graphs available")
     parser.add_argument("--prefill-chunk-size", type=int)
     parser.add_argument("--max-prefill-tokens-per-step", type=int)
 
 
 def prefill_options(args):
-    return {"prefill_mode": args.prefill_mode, "prefill_chunk_size": args.prefill_chunk_size,
+    return {"prefill_mode": args.prefill_mode, "prefill_graph": args.prefill_graph,
+            "prefill_chunk_size": args.prefill_chunk_size,
             "max_prefill_tokens_per_step": args.max_prefill_tokens_per_step}
 
 
