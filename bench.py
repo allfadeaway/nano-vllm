@@ -151,7 +151,6 @@ def main():
 
     seeds = Random(args.seed)
     torch.manual_seed(seeds.getrandbits(63))
-    trial_seeds = [seeds.getrandbits(63) for _ in range(args.repeats)]
     warmup_seeds = Random(seeds.getrandbits(63))
     engine = LLM(str(args.model), enforce_eager=not args.cuda_graph,
                  max_model_len=args.max_model_len, max_num_batched_tokens=args.max_num_batched_tokens,
@@ -159,7 +158,8 @@ def main():
                  tensor_parallel_size=args.tensor_parallel_size)
     for _ in range(args.warmup):
         run_trial(engine, args, warmup_seeds.getrandbits(63), None)
-    for repeat, seed in enumerate(trial_seeds):
+    for repeat in range(args.repeats):
+        seed = seeds.getrandbits(63)
         rows, duration_ns = run_trial(engine, args, seed, RequestMetrics())
         summary = summarize_requests(rows, duration_ns)
         print(json.dumps({"repeat": repeat, "trial_seed": seed, "mode": args.mode,
