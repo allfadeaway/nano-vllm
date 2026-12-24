@@ -55,6 +55,12 @@ class LLMEngine:
         if self.step_profiler is None:
             seqs, is_prefill = self.scheduler.schedule()
             return self._run_step(seqs, is_prefill)
+        if self.step_profiler.nvtx or self.step_profiler.torch_trace:
+            with self.step_profiler.ranges("step"):
+                return self._profiled_step()
+        return self._profiled_step()
+
+    def _profiled_step(self):
         profiler = self.step_profiler
         stats = profiler.begin()
         self.scheduler.step_stats = stats

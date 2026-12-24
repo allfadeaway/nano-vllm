@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from time import perf_counter_ns
 
 from nanovllm.profiling import milliseconds
@@ -7,9 +7,11 @@ from nanovllm.profiling import milliseconds
 class StepProfiler:
     """Collect rank-zero step statistics and optionally time host and CUDA work."""
 
-    def __init__(self, cpu=False, cuda=False):
+    def __init__(self, cpu=False, cuda=False, nvtx=False, torch_trace=False):
         self.cpu = cpu
         self.cuda = cuda
+        self.nvtx = nvtx
+        self.torch_trace = torch_trace
         self.steps = []
         self.pending = []
         self.events = []
@@ -31,13 +33,30 @@ class StepProfiler:
             start.record()
         host_start = perf_counter_ns() if self.cpu else None
         try:
-            yield
+            if self.nvtx or self.torch_trace:
+                with self.ranges(name):
+                    yield
+            else:
+                yield
         finally:
             if self.cpu:
                 self.current[f"{name}_host_ms"] = milliseconds(perf_counter_ns() - host_start)
             if use_events:
                 end.record()
                 self.pending.append((self.current, f"{name}_gpu_ms", start, end))
+
+    @contextmanager
+    def ranges(self, name):
+        with ExitStack() as stack:
+            if self.nvtx:
+                from torch.cuda import nvtx
+
+                stack.enter_context(nvtx.range(f"nanovllm.{name}"))
+            if self.torch_trace:
+                from torch.profiler import record_function
+
+                stack.enter_context(record_function(f"nanovllm.{name}"))
+            yield
 
     def end(self):
         if self.cpu:

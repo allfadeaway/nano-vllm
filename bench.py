@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 from math import isfinite
@@ -54,6 +55,10 @@ def parse_args(argv=None):
     parser.add_argument("--profile-steps", action="store_true", help="collect batch, queue, and KV statistics")
     parser.add_argument("--profile-cpu", action="store_true", help="time step phases on the host")
     parser.add_argument("--profile-cuda", action="store_true", help="time rank-zero CUDA stream intervals")
+    parser.add_argument("--profile-nvtx", action="store_true", help="emit NVTX ranges for Nsight Systems")
+    parser.add_argument("--torch-profile", type=Path, metavar="TRACE.json", help="export a rank-zero Chrome trace")
+    parser.add_argument("--trace-steps", type=int, default=12)
+    parser.add_argument("--trace-skip-steps", type=int, default=0)
     parser.add_argument("--output", type=Path, help="write request, step, and summary JSON to this file")
     args = parser.parse_args(argv)
     if args.warmup < 0 or min(args.num_requests, args.repeats, args.max_model_len,
@@ -61,6 +66,8 @@ def parse_args(argv=None):
         parser.error("warm-up must be non-negative and counts and engine limits must be positive")
     if not 0 < args.gpu_memory_utilization <= 1 or not 1 <= args.tensor_parallel_size <= 8:
         parser.error("invalid GPU memory utilization or tensor parallel size")
+    if args.trace_steps < 1 or args.trace_skip_steps < 0:
+        parser.error("trace steps must be positive and skipped steps non-negative")
     if args.cuda_graph:
         batch_size = min(args.max_num_seqs, 512)
         if batch_size > 8 and batch_size % 16:
@@ -96,7 +103,7 @@ def make_workload(args, seed, vocab_size, max_model_len):
     return requests
 
 
-def drive(engine, requests, sampling_params):
+def drive(engine, requests, sampling_params, trace=None):
     start_ns = perf_counter_ns()
     next_request = 0
     while next_request < len(requests) or not engine.is_finished():
@@ -109,13 +116,28 @@ def drive(engine, requests, sampling_params):
             next_request += 1
         if not engine.is_finished():
             engine.step()
+            if trace is not None:
+                trace.step()
         elif next_request < len(requests):
             next_arrival_ns = start_ns + requests[next_request].arrival_offset_ns
             sleep(max(0, (next_arrival_ns - perf_counter_ns()) / 1e9))
     return start_ns
 
 
-def run_trial(engine, args, seed, metrics, steps=None):
+@contextmanager
+def chrome_trace(path, skip_steps, trace_steps):
+    from torch.profiler import ProfilerActivity, profile, schedule
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                 schedule=schedule(wait=skip_steps, warmup=0, active=trace_steps, repeat=1)) as trace:
+        yield trace
+    if trace.step_num <= skip_steps:
+        raise ValueError(f"trace skips {skip_steps} steps but the trial ran only {trace.step_num}")
+    trace.export_chrome_trace(str(path))
+
+
+def run_trial(engine, args, seed, metrics, steps=None, trace_path=None):
     import torch
     from nanovllm import SamplingParams
 
@@ -129,7 +151,9 @@ def run_trial(engine, args, seed, metrics, steps=None):
     engine.request_metrics = metrics
     engine.step_profiler = steps
     try:
-        start_ns = drive(engine, requests, params)
+        trace_window = chrome_trace(trace_path, args.trace_skip_steps, args.trace_steps) if trace_path else nullcontext()
+        with trace_window as trace:
+            start_ns = drive(engine, requests, params, trace)
     finally:
         engine.request_metrics = None
         engine.step_profiler = None
@@ -162,16 +186,20 @@ def main():
     engine = LLM(str(args.model), enforce_eager=not args.cuda_graph,
                  max_model_len=args.max_model_len, max_num_batched_tokens=args.max_num_batched_tokens,
                  max_num_seqs=args.max_num_seqs, gpu_memory_utilization=args.gpu_memory_utilization,
-                 tensor_parallel_size=args.tensor_parallel_size)
+                 tensor_parallel_size=args.tensor_parallel_size, profile_nvtx=args.profile_nvtx)
     for _ in range(args.warmup):
         run_trial(engine, args, warmup_seeds.getrandbits(63), None)
     trials = []
     for repeat in range(args.repeats):
         seed = seeds.getrandbits(63)
+        trace_path = args.torch_profile
+        if trace_path and args.repeats > 1:
+            trace_path = trace_path.with_name(f"{trace_path.stem}-{repeat:02d}{trace_path.suffix}")
         steps = None
-        if args.profile_steps or args.profile_cpu or args.profile_cuda:
-            steps = StepProfiler(cpu=args.profile_cpu, cuda=args.profile_cuda)
-        requests, duration_ns, step_rows = run_trial(engine, args, seed, RequestMetrics(), steps)
+        if args.profile_steps or args.profile_cpu or args.profile_cuda or args.profile_nvtx or trace_path:
+            steps = StepProfiler(cpu=args.profile_cpu, cuda=args.profile_cuda, nvtx=args.profile_nvtx,
+                                 torch_trace=trace_path is not None)
+        requests, duration_ns, step_rows = run_trial(engine, args, seed, RequestMetrics(), steps, trace_path)
         summary = {"repeat": repeat, "trial_seed": seed, "mode": args.mode, "workload": args.workload,
                    **summarize_requests(requests, duration_ns)}
         print(json.dumps(summary), flush=True)

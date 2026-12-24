@@ -62,7 +62,12 @@ class ModelRunner:
     def loop(self):
         while True:
             method_name, args = self.read_shm()
-            self.call(method_name, *args)
+            if self.config.profile_nvtx and method_name == "run":
+                phase = "prefill" if args[1] else "decode"
+                with torch.cuda.nvtx.range(f"nanovllm.{phase}.worker"):
+                    self.call(method_name, *args)
+            else:
+                self.call(method_name, *args)
             if method_name == "exit":
                 break
 
