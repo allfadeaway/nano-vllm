@@ -85,6 +85,21 @@ class ChunkedPrefillTest(unittest.TestCase):
         self.assertTrue(scheduler.is_finished())
         self.assertFalse(scheduler.block_manager.used_block_ids)
 
+    def test_preempted_partial_prefill_counts_as_reentry(self):
+        scheduler = self.scheduler()
+        scheduler.step_stats = {"preemptions": 0, "output_tokens": 0}
+        seq = Sequence(list(range(10)), SamplingParams(max_tokens=1))
+        scheduler.add(seq)
+        self.step(scheduler)
+        self.step(scheduler)
+        scheduler.waiting.remove(seq)
+        scheduler.preempt(seq)
+        self.step(scheduler)
+        self.assertEqual(seq.num_completion_tokens, 0)
+        self.assertEqual(scheduler.step_stats["prefix_initial_allocations"], 1)
+        self.assertEqual(scheduler.step_stats["prefix_reentry_hit_blocks"], 1)
+        self.assertEqual(scheduler.step_stats["preemptions"], 1)
+
     def test_mixed_step_uses_remaining_token_budget(self):
         scheduler = self.scheduler(prefill_mode="mixed", max_num_batched_tokens=3)
         a = Sequence([1, 2], SamplingParams(max_tokens=5))

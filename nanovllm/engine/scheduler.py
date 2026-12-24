@@ -132,6 +132,7 @@ class Scheduler:
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
+        seq.num_preemptions += 1
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
         if self.step_stats is not None:
@@ -140,7 +141,7 @@ class Scheduler:
     def record_prefix_reuse(self, seq, hits):
         eligible = seq.num_blocks - 1
         active = self.block_manager.shared_prefix_blocks(seq, hits)
-        scope = "reentry" if seq.num_completion_tokens else "initial"
+        scope = "reentry" if seq.num_preemptions else "initial"
         counters = {"allocations": 1, "eligible_requests": int(eligible > 0),
                     "hit_requests": int(hits > 0), "eligible_blocks": eligible,
                     "hit_blocks": hits, "active_hit_blocks": active,
