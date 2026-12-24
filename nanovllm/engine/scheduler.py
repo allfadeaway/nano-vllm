@@ -159,7 +159,8 @@ class Scheduler:
                 continue
             assert token_id is not None
             if seq.is_prefill:
-                assert self.waiting.popleft() is seq
+                assert self.waiting[0] is seq
+                self.waiting.popleft()
                 seq.status = SequenceStatus.RUNNING
                 self.running.append(seq)
             seq.append_token(token_id)

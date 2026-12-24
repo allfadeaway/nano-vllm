@@ -73,6 +73,18 @@ class ChunkedPrefillTest(unittest.TestCase):
             self.step(scheduler)
         self.assertEqual(seq.completion_token_ids, [10, 10, 10])
 
+    def test_final_chunk_can_stop_on_eos(self):
+        scheduler = self.scheduler()
+        seq = Sequence([1, 2, 3, 4], SamplingParams(max_tokens=3))
+        scheduler.add(seq)
+        self.assertEqual(self.step(scheduler), ([seq], "prefill", [None]))
+        scheduled, phase = scheduler.schedule()
+        self.assertEqual((scheduled, phase), ([seq], "prefill"))
+        scheduler.postprocess(scheduled, [99])
+        self.assertEqual(seq.completion_token_ids, [99])
+        self.assertTrue(scheduler.is_finished())
+        self.assertFalse(scheduler.block_manager.used_block_ids)
+
     def test_mixed_step_uses_remaining_token_budget(self):
         scheduler = self.scheduler(prefill_mode="mixed", max_num_batched_tokens=3)
         a = Sequence([1, 2], SamplingParams(max_tokens=5))
