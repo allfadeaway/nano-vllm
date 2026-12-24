@@ -1,31 +1,169 @@
-import os
-import time
-from random import randint, seed
-from nanovllm import LLM, SamplingParams
-# from vllm import LLM, SamplingParams
+import argparse
+from dataclasses import dataclass
+import json
+from math import isfinite
+from pathlib import Path
+from random import Random
+from time import perf_counter_ns, sleep
+
+
+WORKLOADS = {
+    "prefill-heavy": (2048, 128),
+    "decode-heavy": (128, 1024),
+    "balanced": (512, 512),
+}
+
+
+@dataclass
+class BenchmarkRequest:
+    workload: str
+    prompt: list[int]
+    output_length: int
+    arrival_offset_ns: int
+
+
+def length_range(value):
+    try:
+        low, *rest = map(int, value.split(":"))
+        high = rest[0] if rest else low
+        if len(rest) <= 1 and 0 < low <= high:
+            return low, high
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a positive length or MIN:MAX")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Benchmark nano-vllm with synthetic token IDs")
+    parser.add_argument("--model", type=Path, default=Path("~/huggingface/Qwen3-0.6B"))
+    parser.add_argument("--workload", choices=(*WORKLOADS, "mixed"), default="mixed")
+    parser.add_argument("--mode", choices=("offline", "online"), default="offline")
+    parser.add_argument("--request-rate", type=float, help="online arrivals per second")
+    parser.add_argument("--num-requests", type=int, default=256)
+    parser.add_argument("--input-length", type=length_range, metavar="N|MIN:MAX")
+    parser.add_argument("--output-length", type=length_range, metavar="N|MIN:MAX")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--warmup", type=int, default=1, help="number of unmeasured workload runs")
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
+    parser.add_argument("--max-num-seqs", type=int, default=512)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    args = parser.parse_args(argv)
+    if args.warmup < 0 or min(args.num_requests, args.repeats, args.max_model_len,
+                              args.max_num_batched_tokens, args.max_num_seqs) < 1:
+        parser.error("warm-up must be non-negative and counts and engine limits must be positive")
+    if not 0 < args.gpu_memory_utilization <= 1 or not 1 <= args.tensor_parallel_size <= 8:
+        parser.error("invalid GPU memory utilization or tensor parallel size")
+    if args.cuda_graph:
+        batch_size = min(args.max_num_seqs, 512)
+        if batch_size > 8 and batch_size % 16:
+            parser.error("with CUDA Graph, --max-num-seqs must be at most 8, a multiple of 16, or at least 512")
+    if args.mode == "online":
+        rate = args.request_rate
+        if rate is None or not isfinite(rate) or rate <= 0 or not isfinite(args.num_requests * 1e9 / rate):
+            parser.error("online mode requires a finite positive --request-rate")
+    elif args.request_rate is not None:
+        parser.error("--request-rate requires online mode")
+    return args
+
+
+def make_workload(args, seed, vocab_size, max_model_len):
+    rng = Random(seed)
+    if args.workload == "mixed":
+        workloads = [tuple(WORKLOADS)[i % len(WORKLOADS)] for i in range(args.num_requests)]
+        rng.shuffle(workloads)
+    else:
+        workloads = [args.workload] * args.num_requests
+    requests = []
+    for index, workload in enumerate(workloads):
+        default_input, default_output = WORKLOADS[workload]
+        input_range = args.input_length or (default_input, default_input)
+        output_range = args.output_length or (default_output, default_output)
+        if input_range[1] + output_range[1] > max_model_len:
+            raise ValueError(f"{workload} input + output can exceed max_model_len={max_model_len}")
+        input_length = rng.randint(*input_range)
+        output_length = rng.randint(*output_range)
+        prompt = [rng.randrange(vocab_size) for _ in range(input_length)]
+        offset = round(index * 1e9 / args.request_rate) if args.mode == "online" else 0
+        requests.append(BenchmarkRequest(workload, prompt, output_length, offset))
+    return requests
+
+
+def drive(engine, requests, sampling_params):
+    start_ns = perf_counter_ns()
+    next_request = 0
+    while next_request < len(requests) or not engine.is_finished():
+        while next_request < len(requests):
+            request = requests[next_request]
+            arrival_ns = start_ns + request.arrival_offset_ns
+            if request.arrival_offset_ns and perf_counter_ns() < arrival_ns:
+                break
+            engine.add_request(request.prompt, sampling_params[next_request], arrival_ns=arrival_ns)
+            next_request += 1
+        if not engine.is_finished():
+            engine.step()
+        elif next_request < len(requests):
+            next_arrival_ns = start_ns + requests[next_request].arrival_offset_ns
+            sleep(max(0, (next_arrival_ns - perf_counter_ns()) / 1e9))
+    return start_ns
+
+
+def run_trial(engine, args, seed, metrics):
+    import torch
+    from nanovllm import SamplingParams
+
+    requests = make_workload(args, seed, engine.config.hf_config.vocab_size, engine.config.max_model_len)
+    capacity = engine.config.num_kvcache_blocks * engine.config.kvcache_block_size
+    if any(len(request.prompt) + request.output_length - 1 > capacity for request in requests):
+        raise ValueError(f"a request exceeds the KV cache capacity of {capacity} tokens")
+    params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=request.output_length)
+              for request in requests]
+    torch.manual_seed(seed)
+    engine.request_metrics = metrics
+    try:
+        start_ns = drive(engine, requests, params)
+    finally:
+        engine.request_metrics = None
+    if metrics is None:
+        return None
+    rows = metrics.rows(start_ns)
+    if len(rows) != len(requests) or any(row["e2e_ms"] is None for row in rows):
+        raise RuntimeError("benchmark ended with incomplete request metrics")
+    for index, (row, request) in enumerate(zip(rows, requests)):
+        row.update(request_index=index, workload=request.workload)
+    return rows, metrics.last_finish_ns - start_ns
 
 
 def main():
-    seed(0)
-    num_seqs = 256
-    max_input_len = 1024
-    max_ouput_len = 1024
+    args = parse_args()
+    args.model = args.model.expanduser().resolve()
+    if not args.model.is_dir():
+        raise SystemExit(f"Local model directory does not exist: {args.model}")
+    import torch
 
-    path = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
-    llm = LLM(path, enforce_eager=False, max_model_len=4096)
+    if not torch.cuda.is_available() or torch.cuda.device_count() < args.tensor_parallel_size:
+        raise SystemExit("Benchmark requires a CUDA device for each tensor parallel rank")
+    from nanovllm import LLM
+    from nanovllm.profiling import RequestMetrics, summarize_requests
 
-    prompt_token_ids = [[randint(0, 10000) for _ in range(randint(100, max_input_len))] for _ in range(num_seqs)]
-    sampling_params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=randint(100, max_ouput_len)) for _ in range(num_seqs)]
-    # uncomment the following line for vllm
-    # prompt_token_ids = [dict(prompt_token_ids=p) for p in prompt_token_ids]
-
-    llm.generate(["Benchmark: "], SamplingParams())
-    t = time.time()
-    llm.generate(prompt_token_ids, sampling_params, use_tqdm=False)
-    t = (time.time() - t)
-    total_tokens = sum(sp.max_tokens for sp in sampling_params)
-    throughput = total_tokens / t
-    print(f"Total: {total_tokens}tok, Time: {t:.2f}s, Throughput: {throughput:.2f}tok/s")
+    seeds = Random(args.seed)
+    torch.manual_seed(seeds.getrandbits(63))
+    trial_seeds = [seeds.getrandbits(63) for _ in range(args.repeats)]
+    warmup_seeds = Random(seeds.getrandbits(63))
+    engine = LLM(str(args.model), enforce_eager=not args.cuda_graph,
+                 max_model_len=args.max_model_len, max_num_batched_tokens=args.max_num_batched_tokens,
+                 max_num_seqs=args.max_num_seqs, gpu_memory_utilization=args.gpu_memory_utilization,
+                 tensor_parallel_size=args.tensor_parallel_size)
+    for _ in range(args.warmup):
+        run_trial(engine, args, warmup_seeds.getrandbits(63), None)
+    for repeat, seed in enumerate(trial_seeds):
+        rows, duration_ns = run_trial(engine, args, seed, RequestMetrics())
+        summary = summarize_requests(rows, duration_ns)
+        print(json.dumps({"repeat": repeat, "trial_seed": seed, "mode": args.mode,
+                          "workload": args.workload, **summary}), flush=True)
 
 
 if __name__ == "__main__":
