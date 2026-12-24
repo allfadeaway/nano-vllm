@@ -44,18 +44,23 @@ def metadata(args, engine):
         "effective_max_model_len": config.max_model_len,
         "kv_block_size": config.kvcache_block_size,
         "kv_total_blocks": config.num_kvcache_blocks,
+        "prefill_mode": config.prefill_mode,
+        "prefill_chunk_size": config.prefill_chunk_size,
+        "max_prefill_tokens_per_step": config.max_prefill_tokens_per_step,
         "arguments": vars(args).copy(),
     }
 
 
 def summarize_steps(rows):
     result = {"preemptions": sum(row["preemptions"] for row in rows)}
-    for phase in ("prefill", "decode"):
+    for phase in ("prefill", "decode", "mixed"):
         batch = [row for row in rows if row["phase"] == phase]
         timing_keys = sorted({key for row in batch for key in row if key.endswith(("_host_ms", "_gpu_ms"))})
         result[phase] = {
             "steps": len(batch),
             "input_tokens": sum(row["input_tokens"] for row in batch),
+            "prefill_input_tokens": sum(row["prefill_input_tokens"] for row in batch),
+            "decode_input_tokens": sum(row["decode_input_tokens"] for row in batch),
             "output_tokens": sum(row["output_tokens"] for row in batch),
             "batch_size": distribution(row["batch_size"] for row in batch),
             "peak_kv_utilization": max((row["kv_utilization_after_schedule"] for row in batch), default=None),

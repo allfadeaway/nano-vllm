@@ -64,7 +64,7 @@ class ModelRunner:
         while True:
             method_name, args = self.read_shm()
             if self.config.profile_nvtx and method_name == "run":
-                phase = "prefill" if args[1] else "decode"
+                phase = args[1]
                 with torch.cuda.nvtx.range(f"nanovllm.{phase}.worker"):
                     self.call(method_name, *args)
             else:
@@ -107,7 +107,7 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
-        self.run(seqs, True)
+        self.run(seqs, "prefill")
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self):
@@ -136,7 +136,7 @@ class ModelRunner:
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
-    def prepare_prefill(self, seqs: list[Sequence]):
+    def prepare_varlen(self, seqs: list[Sequence]):
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -150,7 +150,10 @@ class ModelRunner:
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
             seqlen_k = end
-            input_ids.extend(seq[start:end])
+            if seq.is_prefill:
+                input_ids.extend(seq[start:end])
+            else:
+                input_ids.append(seq.last_token)
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
@@ -203,8 +206,8 @@ class ModelRunner:
         return temperatures
 
     @torch.inference_mode()
-    def run_model(self, input_ids, positions, is_prefill, logit_rows, has_samples):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+    def run_model(self, input_ids, positions, use_varlen, logit_rows, has_samples):
+        if use_varlen or self.enforce_eager or input_ids.size(0) > 512:
             hidden = self.model(input_ids, positions)
             if not has_samples:
                 return None
@@ -226,9 +229,9 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def prepare_run(self, seqs, is_prefill):
-        if is_prefill:
-            input_ids, positions = self.prepare_prefill(seqs)
+    def prepare_run(self, seqs, use_varlen):
+        if use_varlen:
+            input_ids, positions = self.prepare_varlen(seqs)
             samples, token_rows = [], []
             offset = 0
             for index, seq in enumerate(seqs):
@@ -245,22 +248,23 @@ class ModelRunner:
         temperatures = self.prepare_sample([seqs[i] for i in samples]) if self.rank == 0 and samples else None
         return input_ids, positions, samples, logit_rows, temperatures
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None] | None:
+    def run(self, seqs: list[Sequence], phase: str) -> list[int | None] | None:
+        use_varlen = phase != "decode"
         sampled_ids = []
         if self.step_profiler is None:
-            input_ids, positions, samples, logit_rows, temperatures = self.prepare_run(seqs, is_prefill)
-            logits = self.run_model(input_ids, positions, is_prefill, logit_rows, bool(samples))
+            input_ids, positions, samples, logit_rows, temperatures = self.prepare_run(seqs, use_varlen)
+            logits = self.run_model(input_ids, positions, use_varlen, logit_rows, bool(samples))
             if temperatures is not None:
                 sampled_ids = self.sampler(logits, temperatures).tolist()
         else:
             profiler = self.step_profiler
             profiler.current["execution"] = (
-                "eager" if is_prefill or self.enforce_eager or len(seqs) > 512 else "cuda_graph"
+                "eager" if use_varlen or self.enforce_eager or len(seqs) > 512 else "cuda_graph"
             )
             with profiler.span("input_prepare", gpu=True):
-                input_ids, positions, samples, logit_rows, temperatures = self.prepare_run(seqs, is_prefill)
+                input_ids, positions, samples, logit_rows, temperatures = self.prepare_run(seqs, use_varlen)
             with profiler.span("forward", gpu=True):
-                logits = self.run_model(input_ids, positions, is_prefill, logit_rows, bool(samples))
+                logits = self.run_model(input_ids, positions, use_varlen, logit_rows, bool(samples))
             if temperatures is not None:
                 with profiler.span("sampling", gpu=True):
                     sampled = self.sampler(logits, temperatures)

@@ -27,8 +27,8 @@ class Config:
         assert 1 <= self.tensor_parallel_size <= 8
         if self.max_num_batched_tokens < 1 or self.max_num_seqs < 1:
             raise ValueError("batch token and sequence limits must be positive")
-        if self.prefill_mode not in ("legacy", "interleaved"):
-            raise ValueError("prefill_mode must be legacy or interleaved")
+        if self.prefill_mode not in ("legacy", "interleaved", "mixed"):
+            raise ValueError("prefill_mode must be legacy, interleaved, or mixed")
         if self.prefill_mode == "legacy":
             if self.prefill_chunk_size is not None or self.max_prefill_tokens_per_step is not None:
                 raise ValueError("Prefill chunk and budget require a chunked mode")

@@ -53,8 +53,8 @@ class LLMEngine:
 
     def step(self):
         if self.step_profiler is None:
-            seqs, is_prefill = self.scheduler.schedule()
-            return self._run_step(seqs, is_prefill)
+            seqs, phase = self.scheduler.schedule()
+            return self._run_step(seqs, phase)
         if self.step_profiler.nvtx or self.step_profiler.torch_trace:
             with self.step_profiler.ranges("step"):
                 return self._profiled_step()
@@ -68,9 +68,9 @@ class LLMEngine:
         try:
             self._sample_scheduler_state(stats, "before_schedule")
             with profiler.span("schedule"):
-                seqs, is_prefill = self.scheduler.schedule()
+                seqs, phase = self.scheduler.schedule()
             self._sample_scheduler_state(stats, "after_schedule")
-            return self._run_step(seqs, is_prefill)
+            return self._run_step(seqs, phase)
         finally:
             profiler.end()
             self.scheduler.step_stats = None
@@ -83,19 +83,21 @@ class LLMEngine:
         stats[f"running_{boundary}"] = len(scheduler.running)
         stats[f"kv_used_blocks_{boundary}"] = len(blocks.used_block_ids)
 
-    def _run_step(self, seqs, is_prefill):
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+    def _run_step(self, seqs, phase):
+        self.last_step_phase = phase
+        num_tokens = -len(seqs) if phase == "decode" else sum(seq.num_scheduled_tokens for seq in seqs)
         profiler = self.step_profiler
         if profiler is None:
-            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            token_ids = self.model_runner.call("run", seqs, phase)
             self.scheduler.postprocess(seqs, token_ids)
         else:
             stats = profiler.current
-            phase = "prefill" if is_prefill else "decode"
+            prefill_tokens = sum(seq.num_scheduled_tokens for seq in seqs if seq.is_prefill)
             stats.update(phase=phase, batch_size=len(seqs), input_tokens=abs(num_tokens),
+                         prefill_input_tokens=prefill_tokens, decode_input_tokens=abs(num_tokens) - prefill_tokens,
                          kv_total_blocks=len(self.scheduler.block_manager.blocks))
             with profiler.span(phase):
-                token_ids = self.model_runner.call("run", seqs, is_prefill)
+                token_ids = self.model_runner.call("run", seqs, phase)
             with profiler.span("postprocess"):
                 self.scheduler.postprocess(seqs, token_ids)
         if self.request_metrics is not None:
@@ -122,18 +124,23 @@ class LLMEngine:
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}
-        prefill_throughput = decode_throughput = 0.
+        prefill_throughput = decode_throughput = mixed_throughput = 0.
         while not self.is_finished():
             t = perf_counter()
             output, num_tokens = self.step()
-            if num_tokens > 0:
+            if self.last_step_phase == "mixed":
+                mixed_throughput = num_tokens / (perf_counter() - t)
+            elif num_tokens > 0:
                 prefill_throughput = num_tokens / (perf_counter() - t)
             else:
                 decode_throughput = -num_tokens / (perf_counter() - t)
-            pbar.set_postfix({
+            progress = {
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
-            })
+            }
+            if mixed_throughput:
+                progress["Mixed"] = f"{int(mixed_throughput)}tok/s"
+            pbar.set_postfix(progress)
             for seq_id, token_ids in output:
                 outputs[seq_id] = token_ids
                 pbar.update(1)

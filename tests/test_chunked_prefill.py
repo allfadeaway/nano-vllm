@@ -1,3 +1,4 @@
+import pickle
 from types import SimpleNamespace
 import unittest
 
@@ -32,14 +33,14 @@ class ChunkedPrefillTest(unittest.TestCase):
         self.step(scheduler)
         scheduler.add(b)
         for consumed in (3, 6):
-            self.assertEqual(self.step(scheduler), ([a], False, [10]))
-            self.assertEqual(self.step(scheduler), ([b], True, [None]))
+            self.assertEqual(self.step(scheduler), ([a], "decode", [10]))
+            self.assertEqual(self.step(scheduler), ([b], "prefill", [None]))
             self.assertEqual(b.num_cached_tokens, consumed)
             self.assertEqual(b.num_completion_tokens, 0)
         self.assertNotEqual(scheduler.block_manager.blocks[b.block_table[0]].hash, -1)
         self.assertEqual(scheduler.block_manager.blocks[b.block_table[1]].hash, -1)
         self.step(scheduler)
-        self.assertEqual(self.step(scheduler), ([b], True, [10]))
+        self.assertEqual(self.step(scheduler), ([b], "prefill", [10]))
         self.assertTrue(b.is_finished)
         self.assertFalse(b.block_table)
 
@@ -53,7 +54,7 @@ class ChunkedPrefillTest(unittest.TestCase):
         reused = Sequence(prompt, params)
         scheduler.add(reused)
         scheduled, phase = scheduler.schedule()
-        self.assertEqual((scheduled, phase), ([reused], True))
+        self.assertEqual((scheduled, phase), ([reused], "prefill"))
         self.assertEqual((reused.num_cached_tokens, reused.num_scheduled_tokens), (8, 1))
         scheduler.postprocess(scheduled, [10])
         self.assertTrue(reused.is_finished)
@@ -71,3 +72,33 @@ class ChunkedPrefillTest(unittest.TestCase):
         while not scheduler.is_finished():
             self.step(scheduler)
         self.assertEqual(seq.completion_token_ids, [10, 10, 10])
+
+    def test_mixed_step_uses_remaining_token_budget(self):
+        scheduler = self.scheduler(prefill_mode="mixed", max_num_batched_tokens=3)
+        a = Sequence([1, 2], SamplingParams(max_tokens=5))
+        b = Sequence([3, 4, 5], SamplingParams(max_tokens=1))
+        scheduler.add(a)
+        self.step(scheduler)
+        scheduler.add(b)
+        batch, phase = scheduler.schedule()
+        self.assertEqual((batch, phase), ([a, b], "mixed"))
+        self.assertEqual([s.num_scheduled_tokens for s in batch], [1, 2])
+        worker_a, worker_b = pickle.loads(pickle.dumps(batch))
+        self.assertFalse(worker_a.is_prefill)
+        self.assertEqual(worker_a.last_token, a.last_token)
+        self.assertTrue(worker_b.is_prefill)
+        self.assertEqual(worker_b.token_ids, b.token_ids)
+        scheduler.postprocess(batch, [10, None])
+        self.assertEqual(self.step(scheduler), ([a, b], "mixed", [10, 10]))
+        self.assertTrue(b.is_finished)
+
+    def test_saturated_mixed_scheduler_rotates_decode_and_admits_prefill(self):
+        scheduler = self.scheduler(prefill_mode="mixed", max_num_batched_tokens=2)
+        a, b, c = [Sequence([n], SamplingParams(max_tokens=5)) for n in (1, 2, 3)]
+        scheduler.add(a)
+        scheduler.add(b)
+        self.assertEqual(self.step(scheduler), ([a, b], "prefill", [10, 10]))
+        scheduler.add(c)
+        self.assertEqual(self.step(scheduler), ([a, b], "decode", [10, 10]))
+        self.assertEqual(self.step(scheduler), ([a, c], "mixed", [10, 10]))
+        self.assertEqual(self.step(scheduler), ([b, a], "decode", [10, 10]))

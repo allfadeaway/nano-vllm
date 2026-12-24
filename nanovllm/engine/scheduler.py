@@ -14,6 +14,7 @@ class Scheduler:
         self.prefill_chunk_size = config.prefill_chunk_size
         self.max_prefill_tokens_per_step = config.max_prefill_tokens_per_step
         self.decode_turn = False
+        self.prefill_turn = False
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -27,26 +28,45 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
+    def schedule(self) -> tuple[list[Sequence], str]:
         seq_limit = min(self.max_num_seqs, self.max_num_batched_tokens)
+        if self.prefill_mode == "mixed":
+            return self.schedule_mixed(seq_limit)
         if self.prefill_mode == "interleaved" and self.decode_turn and self.running:
             decode = self.schedule_decode(seq_limit)
             if decode:
                 self.decode_turn = False
-                return decode, False
+                return decode, "decode"
         prefill = self.schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
         if prefill:
             self.decode_turn = True
-            return prefill, True
+            return prefill, "prefill"
         decode = self.schedule_decode(seq_limit)
         if decode:
             self.decode_turn = False
-            return decode, False
+            return decode, "decode"
         # A failed Decode admission may have released blocks by preempting a request.
         prefill = self.schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
         if prefill:
             self.decode_turn = True
-            return prefill, True
+            return prefill, "prefill"
+        raise RuntimeError("no request can make progress with the available KV cache blocks")
+
+    def schedule_mixed(self, seq_limit):
+        reserve = int(self.prefill_turn and bool(self.waiting))
+        decode = self.schedule_decode(seq_limit - reserve)
+        prefill = self.schedule_prefill(self.max_num_batched_tokens - len(decode), self.max_num_seqs - len(decode))
+        if not prefill and not decode and reserve:
+            decode = self.schedule_decode(seq_limit)
+            if not decode:
+                prefill = self.schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
+        self.prefill_turn = bool(self.waiting and not prefill and len(decode) == seq_limit)
+        if decode and prefill:
+            return decode + prefill, "mixed"
+        if decode:
+            return decode, "decode"
+        if prefill:
+            return prefill, "prefill"
         raise RuntimeError("no request can make progress with the available KV cache blocks")
 
     def schedule_prefill(self, token_budget, seq_budget):

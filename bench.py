@@ -16,7 +16,7 @@ WORKLOADS = {
 
 
 def add_prefill_arguments(parser):
-    parser.add_argument("--prefill-mode", choices=("legacy", "interleaved"), default="legacy")
+    parser.add_argument("--prefill-mode", choices=("legacy", "interleaved", "mixed"), default="legacy")
     parser.add_argument("--prefill-chunk-size", type=int)
     parser.add_argument("--max-prefill-tokens-per-step", type=int)
 

@@ -14,7 +14,7 @@ python bench.py --model "$MODEL" --workload balanced --num-requests 32 \
 
 ## 测量口径
 
-使用单调时钟。在 `Scheduler.postprocess` 实际提交 output token 后，以该 step 的后处理结束时间作为引擎输出可用时间。部分 Prefill step 可能采样而不提交 token。启动、内部模型 warm-up、用户指定的 warm-up、tokenizer 和报告导出在测量窗口之外。
+使用单调时钟。在 `Scheduler.postprocess` 实际提交 output token 后，以该 step 的后处理结束时间作为引擎输出可用时间。只有完成 Prefill 的序列和执行 Decode 的序列会采样。启动、内部模型 warm-up、用户指定的 warm-up、tokenizer 和报告导出在测量窗口之外。
 
 - **离线批量** `--mode offline` 给全批请求同一个提交起点，完成入队后驱动引擎。测量到最后一个请求完成。
 - **在线到达** `--mode online --request-rate 20` 使用定速开环计划，首个请求立即到达。引擎在 step 间接纳已到达请求。请求时延以计划到达为起点，包含入队滞后；`admission_delay_ms` 单独记录该时间。吞吐窗口覆盖首个到达到最后一个完成，包含空闲和排空时间。使用进程内 token 可用时间，线上网络和 HTTP 开销不在口径内。
@@ -40,6 +40,7 @@ python bench.py --model "$MODEL" --workload mixed --mode online --request-rate 2
 - `--profile-steps` 采集 batch size、输入与输出 token 数、调度前后及后处理后的队列和 KV 块占用。Prefill 输入计入真实执行的分段与重算，Decode 每序列计一个输入 token。KV 利用率按在用物理块数除以总块数。抢占按每次调用计数。
 - Prefix Cache 以成功分配为统计单位。可复用块范围遵循 `can_allocate`，排除尾块；命中区分活跃共享和空闲块重新启用。首次分配和抢占后重入分别汇总。请求命中率的分母是存在可复用块位置的请求数，块命中率的分母是这些位置的总数。
 - `--profile-cpu` 记录调度、模型准备、forward、采样、结果转到主机、后处理和全 step 的主机墙钟。`prefill_host_ms` 和 `decode_host_ms` 覆盖模型 runner 调用，包括现有等待和 TP 派发。
+- `mixed` step 同时执行 Prefill 和 Decode。该 step 的 `prefill_input_tokens` 和 `decode_input_tokens` 分别统计两类输入，`mixed_host_ms` 和 `forward_gpu_ms` 覆盖整批执行。
 - `--profile-cuda` 记录 rank 0 上输入准备、forward 和 sampling 区间。GPU Event 来自同一 CUDA stream，异步累积并在已有工作完成后读取，最终读取必要时在窗口外等待。GPU 区间是 stream 两点间的时间，可能含 stream 等待或 launch 空隙。Graph 的 forward 区间包含静态输入拷贝、replay 和 logits。
 - JSON 输出含 `metadata`、每轮请求、step 和汇总。CSV 在输出目录写 `metadata.json`、`requests.csv`、`steps.csv` 和 `summary.csv`。请求表的 ITL 列为 JSON 数组，分场景单独导出。无采样的指标留空。
 
@@ -63,3 +64,19 @@ python bench.py --model "$MODEL" --workload balanced --num-requests 8 \
 2. 分别做低、中、高三个到达率的在线 Mixed 实验。观察 TTFT 和 E2E 的 P95/P99 随吞吐、Waiting 队列及入队滞后如何变化。
 3. 用相同输入打开 CPU/CUDA step 计时，对照 Prefill/Decode 的 batch size、forward、主机等待、KV 利用率、命中和抢占。用 Nsight 或 PyTorch Trace 抽样复查 kernel 和 CPU 时间线。
 4. 回归时在独立进程中加载基线 `bb823b3` 和当前版本，固定采样种子、输入 token ID、输出上限和执行模式。逐请求比对 token ID、输出顺序及完成长度，再在当前版本比较 Profiling 开关。分别验证 Eager 与 Graph，同一进程一次只运行一个引擎。
+
+## Chunked Prefill 对照
+
+`--prefill-mode legacy` 沿用 Prefill 优先调度。`interleaved` 在有界 Prefill 批次之间执行 Decode，保留纯 Decode 的 CUDA Graph 路径。`mixed` 用剩余 batch 槽位和 token 额度把 Prefill chunk 与 Decode 放进同一 Eager forward。Decode 轮转获得槽位，持续饱和时为等待中的 Prefill 留出额度。
+
+`--prefill-chunk-size` 限制单请求的每步 Prefill 输入，`--max-prefill-tokens-per-step` 限制该步 Prefill 总输入，默认等于 chunk size。`--max-num-batched-tokens` 始终限制每步总输入，包含每个 Decode 序列的一个 token。Prefill 继续使用现有的逐请求 KV block 预分配。
+
+```bash
+python -m experiments.prefill_decode_interference --model "$MODEL" \
+  --prefill-mode mixed --prefill-chunk-size 256 --output-dir results/mixed-256
+python bench.py --model "$MODEL" --workload mixed --mode online --request-rate 20 \
+  --prefill-mode interleaved --prefill-chunk-size 256 --max-prefill-tokens-per-step 512 \
+  --profile-cpu --profile-cuda --output results/interleaved-online.json
+```
+
+干扰实验在 A 提交第 100 个 token 后入队 B。比较 A 在 B 入队至完成窗口内的最大 ITL 和 B 的 TTFT，另用 Benchmark 对比输出吞吐与 ITL P95/P99。分块越小，单次干扰可能越短，而 B 的 Prefill 轮数可能越多。纯 Prefill chunk 可异步提交，实际设备时间参考 CUDA Event 字段。
