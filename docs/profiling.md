@@ -10,7 +10,7 @@ python bench.py --model "$MODEL" --workload balanced --num-requests 32 \
   --seed 123 --warmup 1 --repeats 3 --no-cuda-graph --output results/eager.json
 ```
 
-`prefill-heavy`、`decode-heavy` 和 `balanced` 的默认输入和输出长度分别为 2048/128、128/1024 和 512/512 token。`mixed` 把请求尽可能平均地分配给三类 workload，再按种子打乱顺序。`--input-length` 和 `--output-length` 可传固定长度或闭区间 `MIN:MAX`。合计长度须适配模型上下文。脚本生成合法词表范围内的 token ID，以 `ignore_eos=True` 执行固定长度 workload。每轮都有可重放的 trial seed，warm-up 使用独立种子。开启 CUDA Graph 后，默认的 `legacy` 模式只对 Decode 重放图。两种分块模式也支持对 Prefill 和混合批次重放图。
+`prefill-heavy`、`decode-heavy` 和 `balanced` 的默认输入和输出长度分别为 2048/128、128/1024 和 512/512 token。`mixed` 把请求尽可能平均地分配给三类 workload，再按种子打乱顺序。`--input-length` 和 `--output-length` 可传固定长度或闭区间 `MIN:MAX`。合计长度须适配模型上下文。脚本生成合法词表范围内的 token ID，以 `ignore_eos=True` 执行固定长度 workload。每轮都有可重放的 trial seed，warm-up 使用独立种子。本分支默认使用静态 Mixed 256，支持纯 Prefill、纯 Decode 和混合批次重放图。动态预算及请求级时延指标见 [SLO 调度](slo_scheduling.md)。
 
 ## 测量口径
 
@@ -65,7 +65,9 @@ python bench.py --model "$MODEL" --workload balanced --num-requests 8 \
 3. 用相同输入打开 CPU/CUDA step 计时，对照 Prefill/Decode 的 batch size、forward、主机等待、KV 利用率、命中和抢占。用 Nsight 或 PyTorch Trace 抽样复查 kernel 和 CPU 时间线。
 4. 回归时在独立进程中加载基线 `bb823b3` 和当前版本，固定采样种子、输入 token ID、输出上限和执行模式。逐请求比对 token ID、输出顺序及完成长度，再在当前版本比较 Profiling 开关。分别验证 Eager 与 Graph，同一进程一次只运行一个引擎。
 
-## Chunked Prefill 对照
+## 历史实验 · Chunked Prefill 对照
+
+以下命令和结果对应 `v0.3.0-chunked-prefill.1`，请在该标签上复现。当前分支仅保留 Mixed 调度，原来的 Legacy 和 Interleaved 入口已移除。
 
 `--prefill-mode legacy` 沿用 Prefill 优先调度。`interleaved` 在有界 Prefill 批次之间执行 Decode。`mixed` 用剩余 batch 槽位和 token 额度把 Prefill chunk 与 Decode 放进同一次 forward。Decode 轮转获得槽位，持续饱和时为等待中的 Prefill 留出额度。
 
