@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.llm_engine import LLMEngine
+from nanovllm.profiling import RequestMetrics
 from nanovllm.sampling_params import SamplingParams
 
 
@@ -76,3 +78,49 @@ class DynamicTest(unittest.TestCase):
         self.assertEqual(self.s.select_budget(1, 0), (512, "no_decode"))
         self.assertEqual(self.s.schedule(), ([self.b], "prefill"))
         self.assertEqual(self.b.num_scheduled_tokens, 512)
+
+    def test_preempted_decode_keeps_itl_when_recomputing(self):
+        self.s.running.remove(self.a)
+        self.s.preempt(self.a)
+        self.assertIs(self.s.waiting[0], self.a)
+        self.assertEqual(self.a.slack_ns(13_000_000), -1_000_000)
+        self.assertEqual(self.a.num_completion_tokens, 1)
+        self.assertEqual(self.a.first_token_ns, 0)
+
+    def test_time_boundary_and_partial_prefill_without_profiler(self):
+        engine = LLMEngine.__new__(LLMEngine)
+        engine.scheduler = Scheduler(self.s.config)
+        engine.request_metrics = RequestMetrics()
+        engine.step_profiler = None
+        tokens = iter([[None], [0], [17]])
+        engine.model_runner = SimpleNamespace(call=lambda *args: next(tokens), last_execution="cuda_graph",
+                                              last_graph_budget=None)
+        params = SamplingParams(max_tokens=2, ttft_slo_ms=10, itl_slo_ms=5)
+        with patch("nanovllm.engine.llm_engine.perf_counter_ns", side_effect=[100, 200, 300, 400]):
+            engine.add_request([7] * 513, params, arrival_ns=0)
+            seq = engine.scheduler.waiting[0]
+            engine.step()
+            self.assertIsNone(seq.first_token_ns)
+            engine.step()
+            self.assertEqual((seq.first_token_ns, seq.last_token_ns), (300, 300))
+            engine.step()
+        self.assertEqual(seq.completion_token_ids, [0, 17])
+        self.assertEqual(seq.last_token_ns, 400)
+        self.assertEqual(engine.request_metrics.requests[seq.seq_id].token_times_ns, [300, 400])
+        self.assertEqual(engine.request_metrics.rows(0)[0]["ttft_ms"], 0.0003)
+
+    def test_long_decode_and_multiple_short_deadlines_make_progress(self):
+        self.a.itl_slo_ns = 1
+        c = Sequence([3], SamplingParams(max_tokens=2))
+        self.s.add(c)
+        for _ in range(100):
+            if self.s.is_finished():
+                break
+            batch, phase = self.s.schedule()
+            self.assertLessEqual(sum(x.num_scheduled_tokens for x in batch), self.s.max_num_batched_tokens)
+            self.assertLessEqual(len(batch), self.s.max_num_seqs)
+            tokens = [0 if x.num_cached_tokens + x.num_scheduled_tokens == len(x) else None for x in batch]
+            self.s.postprocess(batch, tokens)
+        self.assertTrue(self.s.is_finished())
+        self.assertEqual([s.num_completion_tokens for s in [self.a, self.b, c]], [40, 1, 2])
+        self.assertFalse(self.s.block_manager.used_block_ids)
