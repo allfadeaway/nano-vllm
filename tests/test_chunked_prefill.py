@@ -13,7 +13,7 @@ class ChunkedPrefillTest(unittest.TestCase):
         Sequence.block_size = 4
 
     def scheduler(self, **overrides):
-        config = dict(max_num_seqs=4, max_num_batched_tokens=16, prefill_mode="interleaved",
+        config = dict(max_num_seqs=4, max_num_batched_tokens=16, prefill_mode="mixed",
                       prefill_chunk_size=3, max_prefill_tokens_per_step=3, eos=99,
                       kvcache_block_size=4, num_kvcache_blocks=32)
         config.update(overrides)
@@ -25,7 +25,7 @@ class ChunkedPrefillTest(unittest.TestCase):
         scheduler.postprocess(seqs, tokens)
         return seqs, phase, tokens
 
-    def test_interleave_and_commit_across_unaligned_blocks(self):
+    def test_mix_and_commit_across_unaligned_blocks(self):
         scheduler = self.scheduler()
         a = Sequence([1, 2], SamplingParams(max_tokens=10))
         b = Sequence(list(range(8)), SamplingParams(max_tokens=1))
@@ -33,14 +33,12 @@ class ChunkedPrefillTest(unittest.TestCase):
         self.step(scheduler)
         scheduler.add(b)
         for consumed in (3, 6):
-            self.assertEqual(self.step(scheduler), ([a], "decode", [10]))
-            self.assertEqual(self.step(scheduler), ([b], "prefill", [None]))
+            self.assertEqual(self.step(scheduler), ([a, b], "mixed", [10, None]))
             self.assertEqual(b.num_cached_tokens, consumed)
             self.assertEqual(b.num_completion_tokens, 0)
         self.assertNotEqual(scheduler.block_manager.blocks[b.block_table[0]].hash, -1)
         self.assertEqual(scheduler.block_manager.blocks[b.block_table[1]].hash, -1)
-        self.step(scheduler)
-        self.assertEqual(self.step(scheduler), ([b], "prefill", [10]))
+        self.assertEqual(self.step(scheduler), ([a, b], "mixed", [10, 10]))
         self.assertTrue(b.is_finished)
         self.assertFalse(b.block_table)
 

@@ -10,7 +10,7 @@ class PrefillGraph:
     def __init__(self, model, config):
         self.max_seqs = min(config.max_num_seqs, 32)
         self.max_context = config.max_model_len
-        decode = self.max_seqs - 1 if config.prefill_mode == "mixed" else 0
+        decode = self.max_seqs - 1
         n = min(config.max_num_batched_tokens, config.max_model_len,
                 min(config.max_prefill_tokens_per_step, 1024) + decode)
         self.capacity = n

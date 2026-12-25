@@ -10,10 +10,8 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
-        self.prefill_mode = config.prefill_mode
         self.prefill_chunk_size = config.prefill_chunk_size
         self.max_prefill_tokens_per_step = config.max_prefill_tokens_per_step
-        self.decode_turn = False
         self.prefill_turn = False
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
@@ -30,27 +28,7 @@ class Scheduler:
 
     def schedule(self) -> tuple[list[Sequence], str]:
         seq_limit = min(self.max_num_seqs, self.max_num_batched_tokens)
-        if self.prefill_mode == "mixed":
-            return self.schedule_mixed(seq_limit)
-        if self.prefill_mode == "interleaved" and self.decode_turn and self.running:
-            decode = self.schedule_decode(seq_limit)
-            if decode:
-                self.decode_turn = False
-                return decode, "decode"
-        prefill = self.schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
-        if prefill:
-            self.decode_turn = True
-            return prefill, "prefill"
-        decode = self.schedule_decode(seq_limit)
-        if decode:
-            self.decode_turn = False
-            return decode, "decode"
-        # A failed Decode admission may have released blocks by preempting a request.
-        prefill = self.schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
-        if prefill:
-            self.decode_turn = True
-            return prefill, "prefill"
-        raise RuntimeError("no request can make progress with the available KV cache blocks")
+        return self.schedule_mixed(seq_limit)
 
     def schedule_mixed(self, seq_limit):
         reserve = int(self.prefill_turn and bool(self.waiting))
@@ -71,12 +49,9 @@ class Scheduler:
 
     def schedule_prefill(self, token_budget, seq_budget):
         scheduled_seqs = []
-        legacy = self.prefill_mode == "legacy"
-        reserved_blocks = 0
-        if not legacy:
-            token_budget = min(token_budget, self.max_prefill_tokens_per_step)
-            reserved_blocks = sum(len(seq.block_table) < seq.num_blocks or len(seq) % self.block_size == 0
-                                  for seq in self.running)
+        token_budget = min(token_budget, self.max_prefill_tokens_per_step)
+        reserved_blocks = sum(len(seq.block_table) < seq.num_blocks or len(seq) % self.block_size == 0
+                              for seq in self.running)
         for seq in self.waiting:
             if not token_budget or len(scheduled_seqs) == seq_budget:
                 break
@@ -87,15 +62,11 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if legacy and token_budget < num_tokens and scheduled_seqs:
-                break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
                 if self.step_stats is not None:
                     self.record_prefix_reuse(seq, num_cached_blocks)
-            seq.num_scheduled_tokens = min(num_tokens, token_budget)
-            if not legacy:
-                seq.num_scheduled_tokens = min(seq.num_scheduled_tokens, self.prefill_chunk_size)
+            seq.num_scheduled_tokens = min(num_tokens, token_budget, self.prefill_chunk_size)
             token_budget -= seq.num_scheduled_tokens
             scheduled_seqs.append(seq)
             if seq.num_scheduled_tokens < num_tokens:
@@ -110,7 +81,7 @@ class Scheduler:
                 raise RuntimeError("a Decode request exceeds the KV cache capacity")
             while not self.block_manager.can_append(seq):
                 partial = next((p for p in self.waiting if p.block_table), None)
-                if partial is not None and self.prefill_mode != "legacy":
+                if partial is not None:
                     self.waiting.remove(partial)
                     self.preempt(partial)
                 elif self.running:
@@ -123,10 +94,7 @@ class Scheduler:
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        if self.prefill_mode == "legacy":
-            self.running.extendleft(reversed(scheduled_seqs))
-        else:
-            self.running.extend(scheduled_seqs)
+        self.running.extend(scheduled_seqs)
         return scheduled_seqs
 
     def preempt(self, seq: Sequence):

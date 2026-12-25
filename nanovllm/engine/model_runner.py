@@ -40,7 +40,7 @@ class ModelRunner:
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
-            if config.prefill_mode != "legacy" and config.prefill_graph:
+            if config.prefill_graph:
                 self.prefill_graph = PrefillGraph(self.model, config)
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)

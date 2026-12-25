@@ -17,7 +17,7 @@ def fixed_token(prompt_length, completion_index):
 def capture_logits(args):
     engine = LLM(args.model, enforce_eager=args.eager, max_model_len=1024, max_num_seqs=8,
                  max_num_batched_tokens=2048, gpu_memory_utilization=0.75, prefill_mode=args.prefill_mode,
-                 prefill_chunk_size=None if args.prefill_mode == "legacy" else 127)
+                 prefill_chunk_size=127)
     rng = Random(17)
     prompts = {n: [rng.randrange(10000) for _ in range(n)] for n in (129, 525)}
     lengths = {129: 16, 525: 3}
@@ -62,7 +62,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--write-reference", action="store_true")
-    parser.add_argument("--prefill-mode", choices=("legacy", "interleaved", "mixed"), default="legacy")
+    parser.add_argument("--prefill-mode", choices=("mixed",), default="mixed")
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     actual = capture_logits(args)
