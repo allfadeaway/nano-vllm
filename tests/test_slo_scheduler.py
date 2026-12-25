@@ -66,6 +66,25 @@ class DynamicTest(unittest.TestCase):
         self.s.postprocess(batch, [None])
         self.assertEqual(self.s.schedule(), ([self.a], "decode"))
 
+    @patch("nanovllm.engine.scheduler.perf_counter_ns", return_value=0)
+    def test_reserved_slot_uses_graph_shape_at_32_rows(self, clock):
+        cfg = self.s.config
+        cfg.max_num_seqs = 32
+        cfg.num_kvcache_blocks = 64
+        scheduler = Scheduler(cfg)
+        scheduler.estimator = self.s.estimator
+        for i in range(32):
+            scheduler.add(Sequence([i], SamplingParams(max_tokens=5)))
+        seqs, _ = scheduler.schedule()
+        scheduler.postprocess(seqs, [1] * 32)
+        scheduler.add(self.b)
+        seqs, phase = scheduler.schedule()
+        self.assertEqual(phase, "decode")
+        scheduler.postprocess(seqs, [1] * 32)
+        batch, phase = scheduler.schedule()
+        self.assertEqual((len(batch), phase), (32, "mixed"))
+        self.assertEqual(self.b.num_scheduled_tokens, 256)
+
     def test_kv_pressure_preserves_decode(self):
         self.b.token_ids = [2] * (256 * 20)
         self.b.num_tokens = len(self.b.token_ids)

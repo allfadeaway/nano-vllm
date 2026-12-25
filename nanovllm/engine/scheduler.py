@@ -107,8 +107,12 @@ class Scheduler:
 
     def schedule_mixed(self, seq_limit):
         self.start_ns = perf_counter_ns() if self.estimator is not None else None
-        budget, reason = self.select_budget(self.start_ns, min(seq_limit, len(self.running)))
-        reserve = int(budget > 0 and (self.prefill_turn or reason == "fairness"))
+        # At saturation a mixed step has one fewer Decode row. Estimate that
+        # shape before choosing the budget, then release the slot on budget 0.
+        reserve = self.prefill_turn and bool(self.waiting)
+        expected = min(seq_limit - int(reserve), len(self.running))
+        budget, reason = self.select_budget(self.start_ns, expected)
+        reserve = int(budget > 0 and (reserve or reason == "fairness"))
         decode = self.schedule_decode(seq_limit - reserve)
         if not decode and not budget and self.waiting:
             # Decode admission can preempt the last running request.
