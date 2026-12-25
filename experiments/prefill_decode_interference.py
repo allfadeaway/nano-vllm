@@ -92,11 +92,40 @@ def plot_itl(path, curves):
     plt.close(fig)
 
 
+def plot_budget(path, steps, itl, itl_slo_ms):
+    """Show one measured pair without mixing decisions across different trials."""
+    from matplotlib import pyplot as plt
+
+    elapsed = [row["start_ms"] - steps[0]["start_ms"] for row in steps]
+    end = [t + row["step_host_ms"] for t, row in zip(elapsed, steps)]
+    fig, (latency, budget) = plt.subplots(2, 1, figsize=(10, 5), sharex=True, layout="constrained")
+    latency.set_title("First measured pair during B's prefill")
+    completions = [t for t, row in zip(end, steps) if row["decode_input_tokens"]]
+    latency.plot(completions, itl[INSERT_AFTER - 1:INSERT_AFTER - 1 + len(completions)],
+                 "o-", color="#3267a8", label="A ITL")
+    if itl_slo_ms is not None:
+        latency.axhline(itl_slo_ms, color="#c43b27", linestyle="--", label="ITL SLO")
+    latency.set_ylabel("Milliseconds")
+    for field, label, color in (("prefill_budget", "Selected", "#208879"),
+                                ("prefill_input_tokens", "Executed", "#283b55")):
+        budget.stairs([row[field] for row in steps], [*elapsed, end[-1]], label=label,
+                      color=color, linewidth=2 if field == "prefill_budget" else 1,
+                      linestyle="-" if field == "prefill_budget" else "--")
+    budget.set_ylabel("Prefill tokens")
+    budget.set_xlabel("Time from first scheduling step after B arrived (ms)")
+    for ax in (latency, budget):
+        ax.grid(alpha=0.2)
+        ax.legend()
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("results/prefill-decode-interference"))
     parser.add_argument("--seed", type=int, default=123)
+    parser.add_argument("--max-num-seqs", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=3, help="measured pairs after one warm-up pair")
     add_prefill_arguments(parser)
     args = parser.parse_args()
@@ -108,7 +137,7 @@ def main():
     from nanovllm.benchmark_report import metadata, write_csv
 
     engine = LLM(str(args.model.expanduser().resolve()), max_model_len=4096,
-                 max_num_batched_tokens=4096, max_num_seqs=8, gpu_memory_utilization=0.75,
+                 max_num_batched_tokens=4096, max_num_seqs=args.max_num_seqs, gpu_memory_utilization=0.75,
                  **prefill_options(args))
     rng = Random(args.seed)
     vocab_size = engine.config.hf_config.vocab_size
@@ -151,6 +180,7 @@ def main():
               "median_ms": medians, "pairs": pairs}
     (args.output_dir / "summary.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     plot_itl(args.output_dir / "a_itl.png", curves)
+    plot_budget(args.output_dir / "budget.png", pairs[0]["window_steps"], curves[1][0], args.itl_slo_ms)
     print(json.dumps(medians))
 
 
