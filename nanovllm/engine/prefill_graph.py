@@ -7,12 +7,13 @@ class PrefillGraph:
     """One bounded, paged CUDA graph for chunked and mixed forwards."""
 
     @torch.inference_mode()
-    def __init__(self, model, config):
+    def __init__(self, model, config, budget=None):
+        self.budget = budget or config.max_prefill_tokens_per_step
         self.max_seqs = min(config.max_num_seqs, 32)
         self.max_context = config.max_model_len
         decode = self.max_seqs - 1
         n = min(config.max_num_batched_tokens, config.max_model_len,
-                min(config.max_prefill_tokens_per_step, 1024) + decode)
+                min(self.budget, 1024) + decode)
         self.capacity = n
         blocks = (config.max_model_len + config.kvcache_block_size - 1) // config.kvcache_block_size
         self.ids = torch.zeros(n, dtype=torch.long)

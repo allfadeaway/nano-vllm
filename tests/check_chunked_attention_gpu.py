@@ -16,7 +16,7 @@ def main():
     runner = ModelRunner.__new__(ModelRunner)
     runner.block_size = 256
     runner.rank = 0
-    runner.prefill_graph = None
+    runner.prefill_graphs = []
     decode = Sequence(list(range(257)))
     decode.is_prefill = False
     decode.num_cached_tokens, decode.num_scheduled_tokens = 256, 1

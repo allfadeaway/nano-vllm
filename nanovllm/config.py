@@ -19,6 +19,7 @@ class Config:
     profile_nvtx: bool = False
     prefill_mode: str = "mixed"
     prefill_graph: bool = True
+    prefill_budgets: tuple[int, ...] = ()
     prefill_chunk_size: int | None = None
     max_prefill_tokens_per_step: int | None = None
 
@@ -36,5 +37,9 @@ class Config:
             self.max_prefill_tokens_per_step = self.prefill_chunk_size
         if min(self.prefill_chunk_size, self.max_prefill_tokens_per_step) < 1:
             raise ValueError("Prefill chunk size and budget must be positive")
+        if any(not isinstance(b, int) or b <= 0 for b in self.prefill_budgets):
+            raise ValueError("budget levels must be positive integers")
+        limit = self.max_prefill_tokens_per_step
+        self.prefill_budgets = tuple(sorted({limit, *(b for b in self.prefill_budgets if b < limit)}))
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
