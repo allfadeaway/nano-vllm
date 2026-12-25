@@ -17,7 +17,7 @@ def fixed_token(prompt_length, completion_index):
 def capture_logits(args):
     engine = LLM(args.model, enforce_eager=args.eager, max_model_len=1024, max_num_seqs=8,
                  max_num_batched_tokens=2048, gpu_memory_utilization=0.75, prefill_mode=args.prefill_mode,
-                 prefill_chunk_size=127)
+                 prefill_chunk_size=127, scheduling_policy=args.scheduling_policy)
     rng = Random(17)
     prompts = {n: [rng.randrange(10000) for _ in range(n)] for n in (129, 525)}
     lengths = {129: 16, 525: 3}
@@ -63,6 +63,7 @@ def main():
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--write-reference", action="store_true")
     parser.add_argument("--prefill-mode", choices=("mixed",), default="mixed")
+    parser.add_argument("--scheduling-policy", choices=("static", "dynamic"), default="static")
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     actual = capture_logits(args)
@@ -78,7 +79,7 @@ def main():
     max_error = error.abs().max().item()
     max_relative_l2 = (error.norm(dim=1) / reference.norm(dim=1)).max().item()
     max_probability_error = (logits.softmax(-1) - reference.softmax(-1)).abs().sum(-1).max().item() / 2
-    print(f"{args.prefill_mode}: {len(actual)} logit rows, max abs {max_error:g}, "
+    print(f"{args.prefill_mode} {args.scheduling_policy}: {len(actual)} logit rows, max abs {max_error:g}, "
           f"max relative L2 {max_relative_l2:.4%}, max probability TV {max_probability_error:.4%}, "
           "exact output routing")
     # Batch shape can change BF16 rounding, especially for logits close to zero.
