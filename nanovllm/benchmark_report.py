@@ -68,6 +68,9 @@ def summarize_steps(rows, duration_ns=None):
                   budget_counts=dict(Counter(row["prefill_budget"] for row in rows)),
                   budget_reasons=dict(Counter(row["budget_reason"] for row in rows)),
                   forced_progress=sum(row["forced_progress"] for row in rows),
+                  prefill_reorders=sum(row.get("prefill_reordered", False) for row in rows),
+                  decode_reorders=sum(row.get("decode_reordered", False) for row in rows),
+                  aged_served=sum(row.get("aged_served", 0) for row in rows),
                   prediction_error_ms=distribution(row.get("prediction_error_ms") for row in rows))
     for phase in ("prefill", "decode", "mixed"):
         batch = [row for row in rows if row["phase"] == phase]

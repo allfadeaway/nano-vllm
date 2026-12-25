@@ -42,6 +42,23 @@ def capture_logits(args):
 
     runner.sampler = sampler
     runner.run = check_run
+    if args.reorder:
+        for n, deadline in [(28, 500), (35, 1), (41, 100), (19, 200)]:
+            prompt = [rng.randrange(10000) for _ in range(n)]
+            engine.add_request(prompt, SamplingParams(max_tokens=4, ignore_eos=True, ttft_slo_ms=deadline,
+                                                      itl_slo_ms=600 - deadline), arrival_ns=0)
+        engine.step()
+        priority = args.scheduling_policy == "dynamic_priority"
+        assert [n for n, _ in samples] == ([35, 41, 19, 28] if priority else [28, 35, 41, 19])
+        engine.scheduler.max_num_seqs = 2  # Force Decode contention after shared Prefill.
+        engine.step()
+        assert [n for n, _ in samples] == ([28, 19] if priority else [28, 35])
+        outputs = {}
+        while not engine.is_finished():
+            finished, _ = engine.step()
+            outputs.update((requests.requests[i].input_tokens, tokens) for i, tokens in finished)
+        assert outputs == {n: [fixed_token(n, i) for i in range(4)] for n in (28, 35, 41, 19)}
+        return logits_by_token
     engine.add_request(prompts[129], SamplingParams(max_tokens=lengths[129], ignore_eos=True))
     a = next(iter(requests.requests.values()))
     injected = False
@@ -62,8 +79,9 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--write-reference", action="store_true")
+    parser.add_argument("--reorder", action="store_true", help="exercise Prefill and Decode contention")
     parser.add_argument("--prefill-mode", choices=("mixed",), default="mixed")
-    parser.add_argument("--scheduling-policy", choices=("static", "dynamic"), default="static")
+    parser.add_argument("--scheduling-policy", choices=("static", "dynamic", "dynamic_priority"), default="static")
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     actual = capture_logits(args)

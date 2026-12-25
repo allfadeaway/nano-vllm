@@ -16,10 +16,11 @@ WORKLOADS = {
 
 
 def add_prefill_arguments(parser):
-    parser.add_argument("--scheduling-policy", choices=("static", "dynamic"), default="static")
+    parser.add_argument("--scheduling-policy", choices=("static", "dynamic", "dynamic_priority"), default="static")
     parser.add_argument("--latency-profile", nargs="+", default=[], help="calibration benchmark JSON files")
     parser.add_argument("--safety-margin-ms", type=float, default=0.5)
     parser.add_argument("--max-prefill-skips", type=int, default=4)
+    parser.add_argument("--priority-aging-steps", type=int, default=64)
     parser.add_argument("--prefill-budgets", type=int, nargs="+", default=[], help="positive budget levels")
     parser.add_argument("--ttft-slo-ms", type=float)
     parser.add_argument("--itl-slo-ms", type=float)
@@ -34,6 +35,7 @@ def prefill_options(args):
     return {"prefill_mode": args.prefill_mode, "prefill_graph": args.prefill_graph,
             "scheduling_policy": args.scheduling_policy, "latency_profiles": tuple(args.latency_profile),
             "safety_margin_ms": args.safety_margin_ms, "max_prefill_skips": args.max_prefill_skips,
+            "priority_aging_steps": args.priority_aging_steps,
             "prefill_budgets": tuple(args.prefill_budgets),
             "prefill_chunk_size": args.prefill_chunk_size,
             "max_prefill_tokens_per_step": args.max_prefill_tokens_per_step}
@@ -77,6 +79,8 @@ def parse_args(argv=None):
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     add_prefill_arguments(parser)
+    parser.add_argument("--alternate-slo-ms", type=float, nargs=2, metavar=("TTFT", "ITL"),
+                        help="override both SLOs for requests 2, 4, 6, ... in arrival order")
     parser.add_argument("--profile-steps", action="store_true", help="collect batch, queue, and KV statistics")
     parser.add_argument("--profile-cpu", action="store_true", help="time step phases on the host")
     parser.add_argument("--profile-cuda", action="store_true", help="time rank-zero CUDA stream intervals")
@@ -171,9 +175,13 @@ def run_trial(engine, args, seed, metrics, steps=None, trace_path=None):
     capacity = engine.config.num_kvcache_blocks * engine.config.kvcache_block_size
     if any(len(request.prompt) + request.output_length - 1 > capacity for request in requests):
         raise ValueError(f"a request exceeds the KV cache capacity of {capacity} tokens")
-    params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=request.output_length,
-                             ttft_slo_ms=args.ttft_slo_ms, itl_slo_ms=args.itl_slo_ms)
-              for request in requests]
+    params = []
+    for i, request in enumerate(requests):
+        ttft, itl = args.ttft_slo_ms, args.itl_slo_ms
+        if i % 2 and args.alternate_slo_ms:
+            ttft, itl = args.alternate_slo_ms
+        params.append(SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=request.output_length,
+                                     ttft_slo_ms=ttft, itl_slo_ms=itl))
     torch.manual_seed(seed)
     engine.scheduler.reset_policy()
     engine.request_metrics = metrics

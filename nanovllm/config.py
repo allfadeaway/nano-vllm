@@ -25,6 +25,7 @@ class Config:
     latency_profiles: tuple[str, ...] = ()
     safety_margin_ms: float = 0.5
     max_prefill_skips: int = 4
+    priority_aging_steps: int = 64
     prefill_chunk_size: int | None = None
     max_prefill_tokens_per_step: int | None = None
 
@@ -36,11 +37,13 @@ class Config:
             raise ValueError("batch token and sequence limits must be positive")
         if self.prefill_mode != "mixed":
             raise ValueError("only mixed scheduling is supported")
-        if self.scheduling_policy not in ("static", "dynamic"):
-            raise ValueError("scheduling_policy must be static or dynamic")
+        if self.scheduling_policy not in ("static", "dynamic", "dynamic_priority"):
+            raise ValueError("scheduling_policy must be static, dynamic or dynamic_priority")
         if self.max_prefill_skips < 1 or not isfinite(self.safety_margin_ms) or self.safety_margin_ms < 0:
             raise ValueError("max_prefill_skips must be positive and the safety margin finite and nonnegative")
-        dynamic = self.scheduling_policy == "dynamic"
+        if self.priority_aging_steps < 1:
+            raise ValueError("priority_aging_steps must be positive")
+        dynamic = self.scheduling_policy != "static"
         if self.prefill_chunk_size is None:
             self.prefill_chunk_size = 512 if dynamic else 256
         if self.max_prefill_tokens_per_step is None:

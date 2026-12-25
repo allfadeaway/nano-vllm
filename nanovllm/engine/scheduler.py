@@ -16,8 +16,9 @@ class Scheduler:
         self.prefill_chunk_size = config.prefill_chunk_size
         self.max_prefill_tokens_per_step = config.max_prefill_tokens_per_step
         self.config = config
+        self.priority = config.scheduling_policy == "dynamic_priority"
         self.estimator = (LatencyEstimator(config.latency_profiles)
-                          if config.scheduling_policy == "dynamic" else None)
+                          if config.scheduling_policy != "static" else None)
         self.reset_policy()
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
@@ -30,13 +31,35 @@ class Scheduler:
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
+        seq.last_served_step = self.step_index
         self.waiting.append(seq)
 
     def reset_policy(self):
+        self.step_index = 0
         self.prefill_turn = False
         self.prefill_skips = 0
         if self.estimator is not None:
             self.estimator.reset()
+
+    def prioritize(self, queue, phase):
+        if len(queue) < 2:
+            return
+        cutoff = self.step_index - self.config.priority_aging_steps
+
+        def rank(seq):
+            # Finish the single in-flight chunked prompt before admitting another.
+            if phase == "prefill" and seq.block_table:
+                return (0,)
+            if seq.last_served_step <= cutoff:
+                return (1, seq.last_served_step, seq.seq_id)
+            slack = seq.slack_ns(self.start_ns)
+            return (2, slack) if slack is not None else (3,)
+
+        ordered = sorted(queue, key=rank)
+        if self.step_stats is not None:
+            self.step_stats[f"{phase}_reordered"] = any(a is not b for a, b in zip(queue, ordered))
+        queue.clear()
+        queue.extend(ordered)
 
     def select_budget(self, now, decode_count):
         if not self.waiting:
@@ -107,6 +130,8 @@ class Scheduler:
 
     def schedule_mixed(self, seq_limit):
         self.start_ns = perf_counter_ns() if self.estimator is not None else None
+        if self.priority:
+            self.prioritize(self.waiting, "prefill")
         # At saturation a mixed step has one fewer Decode row. Estimate that
         # shape before choosing the budget, then release the slot on budget 0.
         reserve = self.prefill_turn and bool(self.waiting)
@@ -127,6 +152,14 @@ class Scheduler:
         self.prefill_skips = self.prefill_skips + 1 if self.waiting and not prefill else 0
         self.decode_count = len(decode)
         self.executed_budget = budget if prefill else 0
+        if self.priority:
+            aged = 0
+            for seq in decode + prefill:
+                aged += self.step_index - seq.last_served_step >= self.config.priority_aging_steps
+                seq.last_served_step = self.step_index + 1
+            self.step_index += 1
+            if self.step_stats is not None:
+                self.step_stats["aged_served"] = aged
         if self.step_stats is not None:
             self.step_stats.update(prefill_budget=budget, budget_reason=reason, prefill_skips=self.prefill_skips,
                                    forced_progress=bool(reason == "fairness" and prefill))
@@ -166,6 +199,9 @@ class Scheduler:
 
     def schedule_decode(self, seq_budget):
         scheduled_seqs = []
+        # Each Decode can require at most one new block. Keep RR if all fit.
+        if self.priority and seq_budget and len(self.running) > min(seq_budget, len(self.block_manager.free_block_ids)):
+            self.prioritize(self.running, "decode")
         while self.running and len(scheduled_seqs) < seq_budget:
             seq = self.running.popleft()
             if seq.num_blocks > len(self.block_manager.blocks):
