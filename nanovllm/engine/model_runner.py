@@ -26,6 +26,7 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.step_profiler = None
+        self.prefill_graph_bytes = 0
         self.prefill_graphs = []
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
@@ -41,11 +42,13 @@ class ModelRunner:
         if not self.enforce_eager:
             self.capture_cudagraph()
             if config.prefill_graph:
+                before = torch.cuda.memory_reserved()
                 for budget in config.prefill_budgets:
                     graph = PrefillGraph(self.model, config, budget)
                     self.prefill_graphs.append(graph)
                     if graph.capacity >= min(config.max_num_batched_tokens, config.max_model_len) or budget >= 1024:
                         break
+                self.prefill_graph_bytes = torch.cuda.memory_reserved() - before
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -220,14 +223,18 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(self, input_ids, positions, use_varlen, logit_rows, has_samples):
+        self.last_graph_budget = None
+        self.last_execution = "cuda_graph"
         if use_varlen or self.enforce_eager or input_ids.size(0) > 512:
             graph = self.select_graph(input_ids.size(0)) if use_varlen else None
             if graph is not None:
                 hidden = graph.replay(input_ids, positions)
+                self.last_graph_budget = graph.budget
                 if self.step_profiler is not None:
                     self.step_profiler.current.update(execution="cuda_graph", graph_tokens=graph.capacity,
                                                       graph_budget=graph.budget)
             else:
+                self.last_execution = "eager"
                 hidden = self.model(input_ids, positions)
             if not has_samples:
                 return None

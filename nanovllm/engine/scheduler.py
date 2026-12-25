@@ -1,8 +1,11 @@
 from collections import deque
+from math import ceil
+from time import perf_counter_ns
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.latency_estimator import LatencyEstimator
 
 
 class Scheduler:
@@ -12,7 +15,10 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.prefill_chunk_size = config.prefill_chunk_size
         self.max_prefill_tokens_per_step = config.max_prefill_tokens_per_step
-        self.prefill_turn = False
+        self.config = config
+        self.estimator = (LatencyEstimator(config.latency_profiles)
+                          if config.scheduling_policy == "dynamic" else None)
+        self.reset_policy()
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -26,19 +32,100 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    def reset_policy(self):
+        self.prefill_turn = False
+        self.prefill_skips = 0
+        if self.estimator is not None:
+            self.estimator.reset()
+
+    def select_budget(self, now, decode_count):
+        if not self.waiting:
+            return 0, "no_waiting"
+        if self.estimator is None:
+            return self.max_prefill_tokens_per_step, "static"
+        if not self.running:
+            return self.max_prefill_tokens_per_step, "no_decode"
+
+        cfg = self.config
+        levels = cfg.prefill_budgets
+        slack = min((s.slack_ns(now) for s in self.running if s.itl_slo_ns), default=None)
+        head = self.waiting[0]
+        remaining = head.slack_ns(now)
+        if self.step_stats is not None:
+            self.step_stats.update(decode_slack_ms=None if slack is None else slack / 1e6,
+                                   head_slack_ms=None if remaining is None else remaining / 1e6)
+        if self.prefill_skips >= cfg.max_prefill_skips:
+            return levels[0], "fairness"
+
+        n = max(1, decode_count)
+        graph = cfg.prefill_graph and not cfg.enforce_eager and n < 32
+        mode = "cuda_graph" if graph else "eager"
+        allowance = float("inf") if slack is None else slack / 1e6 - cfg.safety_margin_ms
+        safe = []
+        for budget in levels:
+            cost = self.estimator.predict(mode, budget, n)
+            if cost is None:
+                # Without calibration, learn from small batches first.
+                if safe:
+                    cost = safe[-1][1] * 1.5
+                elif budget == levels[0]:
+                    decode_mode = "eager" if cfg.enforce_eager or n > 512 else "cuda_graph"
+                    decode_ms = self.estimator.predict(decode_mode, 0, n)
+                    if allowance <= (decode_ms or 0):
+                        return 0, "itl"
+                    return budget, "cold_start"
+                else:
+                    continue
+            if cost <= allowance:
+                safe.append((budget, cost))
+        if not safe:
+            return 0, "itl"
+        target, cost = next((item for item in reversed(safe) if item[0] <= 256), safe[0])
+        tokens = head.num_tokens - head.num_cached_tokens
+        steps = ceil(tokens / min(target, self.prefill_chunk_size))
+        if remaining is not None and remaining / 1e6 <= (steps + 1) * cost:
+            return safe[-1][0], "deadline"
+        if len(self.waiting) > 1:
+            return safe[-1][0], "backlog"
+        return target, "balanced"
+
+    def observe_step(self, now, execution, graph_budget):
+        # Pure Prefill can return before the GPU finishes. Never train on its submission time.
+        if self.estimator is None or not self.decode_count:
+            return
+        budget = graph_budget if graph_budget is not None else self.executed_budget
+        elapsed = (now - self.start_ns) / 1e6
+        if self.step_stats is not None:
+            predicted = self.estimator.predict(execution, budget, self.decode_count)
+            self.step_stats.update(predicted_ms=predicted, token_ready_ms=elapsed,
+                                   prediction_error_ms=None if predicted is None else abs(predicted - elapsed))
+        self.estimator.observe(execution, budget, self.decode_count, elapsed)
+
     def schedule(self) -> tuple[list[Sequence], str]:
         seq_limit = min(self.max_num_seqs, self.max_num_batched_tokens)
         return self.schedule_mixed(seq_limit)
 
     def schedule_mixed(self, seq_limit):
-        reserve = int(self.prefill_turn and bool(self.waiting))
+        self.start_ns = perf_counter_ns() if self.estimator is not None else None
+        budget, reason = self.select_budget(self.start_ns, min(seq_limit, len(self.running)))
+        reserve = int(budget > 0 and (self.prefill_turn or reason == "fairness"))
         decode = self.schedule_decode(seq_limit - reserve)
-        prefill = self.schedule_prefill(self.max_num_batched_tokens - len(decode), self.max_num_seqs - len(decode))
+        if not decode and not budget and self.waiting:
+            # Decode admission can preempt the last running request.
+            budget, reason = self.max_prefill_tokens_per_step, "reentry"
+        available = min(budget, self.max_num_batched_tokens - len(decode))
+        prefill = self.schedule_prefill(available, self.max_num_seqs - len(decode)) if available else []
         if not prefill and not decode and reserve:
             decode = self.schedule_decode(seq_limit)
             if not decode:
                 prefill = self.schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
         self.prefill_turn = bool(self.waiting and not prefill and len(decode) == seq_limit)
+        self.prefill_skips = self.prefill_skips + 1 if self.waiting and not prefill else 0
+        self.decode_count = len(decode)
+        self.executed_budget = budget if prefill else 0
+        if self.step_stats is not None:
+            self.step_stats.update(prefill_budget=budget, budget_reason=reason, prefill_skips=self.prefill_skips,
+                                   forced_progress=bool(reason == "fairness" and prefill))
         if decode and prefill:
             return decode + prefill, "mixed"
         if decode:

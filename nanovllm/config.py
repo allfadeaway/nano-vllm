@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from math import isfinite
 from transformers import AutoConfig
 
 
@@ -20,6 +21,10 @@ class Config:
     prefill_mode: str = "mixed"
     prefill_graph: bool = True
     prefill_budgets: tuple[int, ...] = ()
+    scheduling_policy: str = "static"
+    latency_profiles: tuple[str, ...] = ()
+    safety_margin_ms: float = 0.5
+    max_prefill_skips: int = 4
     prefill_chunk_size: int | None = None
     max_prefill_tokens_per_step: int | None = None
 
@@ -31,15 +36,22 @@ class Config:
             raise ValueError("batch token and sequence limits must be positive")
         if self.prefill_mode != "mixed":
             raise ValueError("only mixed scheduling is supported")
+        if self.scheduling_policy not in ("static", "dynamic"):
+            raise ValueError("scheduling_policy must be static or dynamic")
+        if self.max_prefill_skips < 1 or not isfinite(self.safety_margin_ms) or self.safety_margin_ms < 0:
+            raise ValueError("max_prefill_skips must be positive and the safety margin finite and nonnegative")
+        dynamic = self.scheduling_policy == "dynamic"
         if self.prefill_chunk_size is None:
-            self.prefill_chunk_size = 256
+            self.prefill_chunk_size = 512 if dynamic else 256
         if self.max_prefill_tokens_per_step is None:
             self.max_prefill_tokens_per_step = self.prefill_chunk_size
         if min(self.prefill_chunk_size, self.max_prefill_tokens_per_step) < 1:
             raise ValueError("Prefill chunk size and budget must be positive")
+        if dynamic and not self.prefill_budgets:
+            self.prefill_budgets = (128, 256, 512)
         if any(not isinstance(b, int) or b <= 0 for b in self.prefill_budgets):
             raise ValueError("budget levels must be positive integers")
         limit = self.max_prefill_tokens_per_step
-        self.prefill_budgets = tuple(sorted({limit, *(b for b in self.prefill_budgets if b < limit)}))
+        self.prefill_budgets = tuple(sorted({min(b, limit) for b in self.prefill_budgets} | {limit}))
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

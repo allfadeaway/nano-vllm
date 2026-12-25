@@ -103,6 +103,8 @@ class LLMEngine:
             with profiler.span("postprocess"):
                 self.scheduler.postprocess(seqs, token_ids)
         now_ns = perf_counter_ns()
+        if self.scheduler.estimator is not None:
+            self.scheduler.observe_step(now_ns, self.model_runner.last_execution, self.model_runner.last_graph_budget)
         for seq, token in zip(seqs, token_ids, strict=True):
             if token is not None:
                 seq.record_token(now_ns)

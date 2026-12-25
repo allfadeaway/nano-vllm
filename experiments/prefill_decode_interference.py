@@ -25,6 +25,7 @@ def run_case(engine, prompt_a, prompt_b=None, *, itl_slo_ms=None, ttft_slo_ms=No
     from nanovllm.step_profiler import StepProfiler
 
     requests = RequestMetrics()
+    engine.scheduler.reset_policy()
     steps = StepProfiler(cpu=True, cuda=True)
     params_a = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=A_OUTPUT, itl_slo_ms=itl_slo_ms)
     params_b = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=1, ttft_slo_ms=ttft_slo_ms)

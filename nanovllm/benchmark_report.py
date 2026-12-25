@@ -1,4 +1,5 @@
 import csv
+from collections import Counter
 from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
@@ -45,19 +46,35 @@ def metadata(args, engine):
         "kv_block_size": config.kvcache_block_size,
         "kv_total_blocks": config.num_kvcache_blocks,
         "prefill_mode": config.prefill_mode,
+        "scheduling_policy": config.scheduling_policy,
+        "prefill_budgets": config.prefill_budgets,
+        "prefill_graph_capacities": [g.capacity for g in engine.model_runner.prefill_graphs],
+        "prefill_graph_bytes": engine.model_runner.prefill_graph_bytes,
         "prefill_chunk_size": config.prefill_chunk_size,
         "max_prefill_tokens_per_step": config.max_prefill_tokens_per_step,
         "arguments": vars(args).copy(),
     }
 
 
-def summarize_steps(rows):
+def graph_hit_rate(rows):
+    return sum(row.get("execution") == "cuda_graph" for row in rows) / len(rows) if rows else None
+
+
+def summarize_steps(rows, duration_ns=None):
     result = {"preemptions": sum(row["preemptions"] for row in rows)}
+    schedules = [row["schedule_host_ms"] for row in rows if "schedule_host_ms" in row]
+    result.update(graph_hit_rate=graph_hit_rate(rows), schedule_host_ms=distribution(schedules),
+                  schedule_fraction=sum(schedules) * 1e6 / duration_ns if duration_ns and schedules else None,
+                  budget_counts=dict(Counter(row["prefill_budget"] for row in rows)),
+                  budget_reasons=dict(Counter(row["budget_reason"] for row in rows)),
+                  forced_progress=sum(row["forced_progress"] for row in rows),
+                  prediction_error_ms=distribution(row.get("prediction_error_ms") for row in rows))
     for phase in ("prefill", "decode", "mixed"):
         batch = [row for row in rows if row["phase"] == phase]
         timing_keys = sorted({key for row in batch for key in row if key.endswith(("_host_ms", "_gpu_ms"))})
         result[phase] = {
             "steps": len(batch),
+            "graph_hit_rate": graph_hit_rate(batch),
             "input_tokens": sum(row["input_tokens"] for row in batch),
             "prefill_input_tokens": sum(row["prefill_input_tokens"] for row in batch),
             "decode_input_tokens": sum(row["decode_input_tokens"] for row in batch),

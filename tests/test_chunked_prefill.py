@@ -13,7 +13,7 @@ class ChunkedPrefillTest(unittest.TestCase):
         Sequence.block_size = 4
 
     def scheduler(self, **overrides):
-        config = dict(max_num_seqs=4, max_num_batched_tokens=16, prefill_mode="mixed",
+        config = dict(max_num_seqs=4, max_num_batched_tokens=16, scheduling_policy="static",
                       prefill_chunk_size=3, max_prefill_tokens_per_step=3, eos=99,
                       kvcache_block_size=4, num_kvcache_blocks=32)
         config.update(overrides)

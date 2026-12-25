@@ -16,6 +16,11 @@ WORKLOADS = {
 
 
 def add_prefill_arguments(parser):
+    parser.add_argument("--scheduling-policy", choices=("static", "dynamic"), default="static")
+    parser.add_argument("--latency-profile", nargs="+", default=[], help="calibration benchmark JSON files")
+    parser.add_argument("--safety-margin-ms", type=float, default=0.5)
+    parser.add_argument("--max-prefill-skips", type=int, default=4)
+    parser.add_argument("--prefill-budgets", type=int, nargs="+", default=[], help="positive budget levels")
     parser.add_argument("--ttft-slo-ms", type=float)
     parser.add_argument("--itl-slo-ms", type=float)
     parser.add_argument("--prefill-mode", choices=("mixed",), default="mixed")
@@ -27,6 +32,9 @@ def add_prefill_arguments(parser):
 
 def prefill_options(args):
     return {"prefill_mode": args.prefill_mode, "prefill_graph": args.prefill_graph,
+            "scheduling_policy": args.scheduling_policy, "latency_profiles": tuple(args.latency_profile),
+            "safety_margin_ms": args.safety_margin_ms, "max_prefill_skips": args.max_prefill_skips,
+            "prefill_budgets": tuple(args.prefill_budgets),
             "prefill_chunk_size": args.prefill_chunk_size,
             "max_prefill_tokens_per_step": args.max_prefill_tokens_per_step}
 
@@ -167,6 +175,7 @@ def run_trial(engine, args, seed, metrics, steps=None, trace_path=None):
                              ttft_slo_ms=args.ttft_slo_ms, itl_slo_ms=args.itl_slo_ms)
               for request in requests]
     torch.manual_seed(seed)
+    engine.scheduler.reset_policy()
     engine.request_metrics = metrics
     engine.step_profiler = steps
     try:
@@ -226,7 +235,7 @@ def main():
         print(json.dumps(summary), flush=True)
         if args.output:
             if step_rows:
-                summary["step_diagnostics"] = summarize_steps(step_rows)
+                summary["step_diagnostics"] = summarize_steps(step_rows, duration_ns)
             trials.append({"summary": summary, "requests": requests, "steps": step_rows})
     if args.output:
         write_report(args.output, args.output_format, metadata(args, engine), trials)
