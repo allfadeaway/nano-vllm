@@ -1,6 +1,12 @@
-# 第一阶段 · 自适应 Prefill 预算
+# Mixed Scheduler 的 SLO 调度
 
-从 `v0.3.0-chunked-prefill.1` 开发。只保留 Mixed Scheduler，默认 `static`，单请求 chunk 和每步总预算均为 256。原有 `--prefill-mode mixed` 仍可传入。两种策略共享 FIFO Prefill、轮转 Decode、KV 准入和抢占规则。未加入请求优先级、排序或准入拒绝。
+从 `v0.3.0-chunked-prefill.1` 开发。三种策略共用 Mixed Scheduler、KV 准入与抢占、纯 Prefill、纯 Decode 和混合执行路径。原有 `--prefill-mode mixed` 仍可传入。
+
+| `--scheduling-policy` | 默认 Prefill 预算 | 请求顺序 |
+|---|---|---|
+| `static`（默认） | 固定 256 | FIFO Prefill，轮转 Decode |
+| `dynamic` | 0 / 128 / 256 / 512 | FIFO Prefill，轮转 Decode |
+| `dynamic_priority` | 同 dynamic | 最早截止时间优先（EDF），等待过久时提升优先级 |
 
 ## 运行
 
@@ -28,6 +34,16 @@ for b in 128 256 512; do
 done
 python bench.py "${common[@]}" "${trial[@]}" --scheduling-policy dynamic \
   --latency-profile results/cal/*.json --output results/dynamic.json
+
+# 两类时限。请求按到达顺序编号，1、3、5… 用常规 SLO，2、4、6… 用另一组。
+for policy in dynamic dynamic_priority; do
+  python bench.py --model "$MODEL" --mode online --request-rate 80 --num-requests 24 \
+    --input-length 2048 --output-length 64 --seed 123 --warmup 1 --repeats 3 \
+    --ttft-slo-ms 1800 --itl-slo-ms 20 --alternate-slo-ms 320 12 \
+    --scheduling-policy "$policy" --priority-aging-steps 64 --latency-profile results/cal/*.json \
+    --max-num-seqs 32 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.75 \
+    --profile-cpu --profile-cuda --output "results/long-$policy.json"
+done
 
 # A 的 ITL 和 B 的 TTFT 分别受约束。另输出第一轮的 budget.png。
 python -m experiments.prefill_decode_interference --model "$MODEL" --max-num-seqs 32 \
@@ -63,6 +79,15 @@ while not engine.is_finished():
 
 默认动态模式启动时捕获三档 Prefill 图，纯 Decode 沿用原图。按实际输入选最小可容纳的图，补齐槽位为 -1，隔离补齐序列。每档最多 32 个真实序列、1024 个 Prefill token 加最多 31 个 Decode 槽位，并服从模型长度和全局 token 上限。超范围回退 Eager。关闭分块图可用 `--no-prefill-graph`，关闭全部图可用 `--no-cuda-graph`。图额外显存是捕获前后分配器 reserved bytes 的差值，KV 容量在捕获前确定，显存紧张时需留余量。
 
+## 第二阶段的请求顺序
+
+1. 每步读取一次单调时钟。Prefill 在选择预算前排序，因此队首的紧迫度和实际准入顺序一致。已持有 KV 的分块请求继续执行到 Prefill 完成，避免同时占用多个未完成提示的整份 KV。KV 不足时仍可能被 Decode 抢占。
+2. 普通候选按剩余时间升序，已超时的负值保留。首 token 前看 TTFT，此后看下一 token 的 ITL，包括被抢占后回到 waiting 的请求。没有对应 SLO 时排在有期限的请求后，同期限保留当前队列顺序。排序不扣除预计服务时间，估算器只参与预算选择。
+3. Decode 在批次槽位不足或空闲 KV 块少于运行请求数时排序，后者是每行最多新增一块的保守判断。其余情况保持轮转顺序。重排发生在调度队列中，模型收到的行顺序和 postprocess 一致。
+4. 从入队或最近一次实际服务起跳过 `--priority-aging-steps` 个完整 step（默认 64）后，优先于普通候选，依次按最早服务步、最小序号排序。推进任意 chunk 也算服务。该机制与 `--max-prefill-skips` 分别作用于单请求和 Prefill 队列。阈值是提权时机，KV 不足、已开始的长输入和其他老请求仍会延长等待。
+
+开启 step profiling 后，`prefill_reorders` 和 `decode_reorders` 分别累计队列顺序改变的步数，包含调整队尾而未改变当步入选集合的情况。`aged_served` 统计等待达到阈值并在本步获得服务的请求次数。同一请求可多次计入。
+
 ## 统计口径
 
 - 在线 TTFT 从计划到达算到首个输出，包含入队滞后。离线请求共用批次起点，分开报告。ITL 是每两个相邻 token 的间隔，TPOT 是同一请求的平均间隔。TPOT 仅用于描述。
@@ -80,11 +105,14 @@ PYTHONPATH=. python tests/check_chunked_attention_gpu.py
 PYTHONPATH=. python tests/check_prefill_graph_gpu.py --model "$MODEL"
 PYTHONPATH=. python tests/check_chunked_prefill_gpu.py --model "$MODEL" --write-reference --reference /tmp/mixed.pt
 PYTHONPATH=. python tests/check_chunked_prefill_gpu.py --model "$MODEL" --scheduling-policy dynamic --reference /tmp/mixed.pt
+PYTHONPATH=. python tests/check_chunked_prefill_gpu.py --model "$MODEL" --scheduling-policy dynamic_priority --reference /tmp/mixed.pt
+PYTHONPATH=. python tests/check_chunked_prefill_gpu.py --model "$MODEL" --reorder --write-reference --reference /tmp/reorder.pt
+PYTHONPATH=. python tests/check_chunked_prefill_gpu.py --model "$MODEL" --reorder --scheduling-policy dynamic_priority --reference /tmp/reorder.pt
 ```
 
 固定续写对照使用相同的 127-token 上限，检查调度和输出路由。多档图检查独立覆盖 128、256、512 和回落至小图。不同批形状的 BF16 严格阈值问题见 [历史回归记录](profiling.md)，相同形状通过不代表随机采样输出始终逐 token 一致。
 
-## 单卡实测
+## 第一阶段单卡实测
 
 测试平台为 RTX 4090（24,564 MiB），Driver 580.82.07，PyTorch 2.5.1+cu124，FlashAttention 2.7.4.post1，Qwen3-0.6B BF16，TP=1。校准使用 `aa9f4de` 的静态 Mixed，正式测量使用 `c406a04`。后续修正了 32 行饱和预留槽时的预测并发数，正式负载最多 24 个请求，不触发该分支。
 
@@ -122,3 +150,47 @@ A 输入 128、输出 512，第 100 个输出后插入 2048 输入、1 输出的
 | 50 / 6 | 5.17 | 69.87 | 0/3 |
 
 最严格一组中动态保护了 A，B 三次均超时。静态 256 的 A 峰值为 6.06 ms、B TTFT 为 42.44 ms，三次中有一次同时通过。动态策略的收益取决于负载和两个期限的组合。
+
+## 第二阶段单卡实测
+
+使用 `6b861ee` 在同一台 RTX 4090 上重新测试五种策略。模型、软件、校准文件沿用第一阶段。每步最多 32 个请求、4096 个 token，显存利用率配置为 0.75。开启 CPU 与 CUDA step profiling。六组均按在线等间隔到达，seed 123，每策略每组预热一次、测量三次。表中各项为三轮算术平均，分位数先逐轮统计再取均值。
+
+| 场景 | 请求数 | 到达率（请求/s） | 输入 / 输出 token | 常规 TTFT / ITL ms | 紧急 TTFT / ITL ms |
+|---|---:|---:|---|---:|---:|
+| 中等负载 | 16 | 15 | 256–2048 / 32–128 | 900 / 20 | 160 / 12 |
+| 同期限 Mixed | 24 | 20 | Mixed 默认长度 | 100 / 8 | 同常规 |
+| 变长高负载 | 32 | 60 | 256–2048 / 32–128 | 900 / 20 | 160 / 12 |
+| 长输入 | 24 | 80 | 2048 / 64 | 1800 / 20 | 320 / 12 |
+| 长输入同 ITL | 24 | 80 | 2048 / 64 | 1800 / 20 | 320 / 20 |
+| Decode 竞争 | 48 | 1000 | 128 / 128 | 800 / 30 | 150 / 8 |
+
+最后一组是短时突发，1000 请求/s 为发送速率。每组都计入排空时间。长输入同 ITL 为补充实验，仅放宽紧急组的 ITL，用于观察 TTFT 排序收益。不同策略输入、生成长度和到达计划逐轮配对。
+
+**请求达标率 % / Goodput（请求/s）**
+
+| 场景 | 静态 128 | 静态 256 | 静态 512 | 动态 | 动态 + EDF |
+|---|---:|---:|---:|---:|---:|
+| 中等负载 | 100.0 / 12.07 | 100.0 / 12.24 | 100.0 / 11.95 | 100.0 / 12.25 | 100.0 / 12.22 |
+| 同期限 Mixed | 6.9 / 0.31 | 40.3 / 1.83 | 4.2 / 0.19 | 34.7 / 1.54 | 58.3 / 2.58 |
+| 变长高负载 | 54.2 / 9.35 | 72.9 / 16.55 | 51.0 / 12.39 | 52.1 / 12.78 | 51.0 / 12.82 |
+| 长输入 | 58.3 / 6.25 | 66.7 / 9.63 | 50.0 / 8.80 | 50.0 / 8.14 | 50.0 / 8.28 |
+| 长输入同 ITL | 58.3 / 6.28 | 66.7 / 9.68 | 75.0 / 13.26 | 75.0 / 13.29 | 100.0 / 17.16 |
+| Decode 竞争 | 50.0 / 27.27 | 50.0 / 28.13 | 50.0 / 24.98 | 50.0 / 25.56 | 100.0 / 52.71 |
+
+**动态预算 → 动态预算加 EDF**
+
+| 场景 | TTFT P99 ms | ITL P99 ms | TPOT P99 ms | 输出 token/s | 调度 µs/步 |
+|---|---:|---:|---:|---:|---:|
+| 中等负载 | 50.84 → 50.95 | 6.71 → 6.79 | 4.84 → 4.83 | 868 → 866 | 21.61 → 23.77 |
+| 同期限 Mixed | 198.31 → 207.30 | 6.80 → 6.75 | 5.97 → 5.96 | 2452 → 2455 | 24.78 → 27.89 |
+| 变长高负载 | 253.91 → 258.26 | 12.13 → 12.00 | 10.53 → 10.51 | 1929 → 1974 | 42.52 → 49.19 |
+| 长输入 | 893.75 → 906.56 | 12.22 → 12.32 | 10.51 → 10.34 | 1042 → 1060 | 47.85 → 53.30 |
+| 长输入同 ITL | 728.64 → 791.55 | 12.34 → 12.77 | 11.51 → 11.66 | 1134 → 1098 | 41.16 → 52.98 |
+| Decode 竞争 | 375.28 → 248.80 | 8.40 → 12.25 | 4.85 → 5.61 | 6544 → 6747 | 44.40 → 70.31 |
+
+- **Decode 竞争**。EDF 每轮平均重排 Prefill 11 步、Decode 104 步。紧急组平均 TTFT 从 120.7 降至 35.6 ms，常规组从 112.9 增至 170.8 ms。总体 ITL P99 升高，常规组有 30 ms 余量，紧急组满足 8 ms，间隔级达标率从 97.76% 提升到 100%。调度耗时占比从 1.21% 升至 1.85%。
+- **长输入**。紧急组平均 TTFT 从 428.9 降至 127.1 ms，常规组从 391.5 增至 660.7 ms。每轮平均 5.33 次服务达到老化阈值。整体 TTFT 达标率从 70.8% 升至 100%，间隔级 ITL 达标率从 98.48% 降至 96.63%。紧急组每个请求都至少有一个间隔超过 12 ms。两组 ITL 都设为 20 ms 时，EDF 的 Goodput 提升 29.1%，吞吐降低 3.2%。
+- **变长高负载**。EDF 的 TTFT 达标率从 91.7% 提至 100%，请求级达标率却从 52.1% 降到 51.0%。这组和长输入 12 ms 组均由静态 256 取得最高 Goodput。优先级无法缩短单次高耗时的 Mixed step。
+- **同期限 Mixed 和中等负载**。这两组未出现队列重排。同期限 Mixed 的 TTFT 达标率均为 68.1%，间隔级 ITL 达标率分别为 99.887% 和 99.980%。每请求要求全部间隔通过，少量慢步会同时影响多个长输出请求。三轮差值不能归因于 EDF 排序。
+- **校验范围**。90 轮共 37,969 步均命中 CUDA Graph，未超过 32 行。按请求和逐间隔重新计算了达标数与 Goodput，检查了输出长度、KV 释放和批次预算。26 项单元测试在普通及优化模式下均通过。原始固定续写 19 行和四请求重排 16 行 logits 与静态参考逐值相同，6 个图回放用例与相同形状的 Eager 结果一致。
+- **数值边界**。额外三请求探针中，静态轮转与 EDF 使部分 Decode 批次在一行和两行之间变化，12 行 logits 有 4 行不同，最大相对 L2 为 2.976%，超过 2% 回归阈值。仅用静态策略改变 Decode 分组也复现相同最大差值。按各请求的批次形状匹配静态参考后 12 行完全一致。测试固定了续写 token，验证了输出归属，未证明跨形状的 BF16 随机生成逐 token 一致。
