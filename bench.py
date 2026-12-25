@@ -16,6 +16,8 @@ WORKLOADS = {
 
 
 def add_prefill_arguments(parser):
+    parser.add_argument("--ttft-slo-ms", type=float)
+    parser.add_argument("--itl-slo-ms", type=float)
     parser.add_argument("--prefill-mode", choices=("mixed",), default="mixed")
     parser.add_argument("--no-prefill-graph", dest="prefill_graph", action="store_false",
                         help="disable chunk graph replay while keeping Decode graphs available")
@@ -161,7 +163,8 @@ def run_trial(engine, args, seed, metrics, steps=None, trace_path=None):
     capacity = engine.config.num_kvcache_blocks * engine.config.kvcache_block_size
     if any(len(request.prompt) + request.output_length - 1 > capacity for request in requests):
         raise ValueError(f"a request exceeds the KV cache capacity of {capacity} tokens")
-    params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=request.output_length)
+    params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=request.output_length,
+                             ttft_slo_ms=args.ttft_slo_ms, itl_slo_ms=args.itl_slo_ms)
               for request in requests]
     torch.manual_seed(seed)
     engine.request_metrics = metrics

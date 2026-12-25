@@ -44,9 +44,11 @@ class LLMEngine:
             p.join()
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams, *, arrival_ns: int | None = None):
+        if arrival_ns is None:
+            arrival_ns = perf_counter_ns()
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        seq = Sequence(prompt, sampling_params)
+        seq = Sequence(prompt, sampling_params, arrival_ns=arrival_ns)
         self.scheduler.add(seq)
         if self.request_metrics is not None:
             self.request_metrics.enqueue(seq, perf_counter_ns(), arrival_ns)
@@ -100,8 +102,12 @@ class LLMEngine:
                 token_ids = self.model_runner.call("run", seqs, phase)
             with profiler.span("postprocess"):
                 self.scheduler.postprocess(seqs, token_ids)
+        now_ns = perf_counter_ns()
+        for seq, token in zip(seqs, token_ids, strict=True):
+            if token is not None:
+                seq.record_token(now_ns)
         if self.request_metrics is not None:
-            self.request_metrics.observe(seqs, perf_counter_ns())
+            self.request_metrics.observe(seqs, now_ns)
         if profiler is not None:
             self._sample_scheduler_state(profiler.current, "after_postprocess")
             for boundary in ("before_schedule", "after_schedule", "after_postprocess"):

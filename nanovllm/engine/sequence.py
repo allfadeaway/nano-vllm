@@ -1,6 +1,7 @@
 from copy import copy
 from enum import Enum, auto
 from itertools import count
+from time import perf_counter_ns
 
 from nanovllm.sampling_params import SamplingParams
 
@@ -15,7 +16,7 @@ class Sequence:
     block_size = 256
     counter = count()
 
-    def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
+    def __init__(self, token_ids: list[int], sampling_params=SamplingParams(), *, arrival_ns=None):
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
@@ -30,6 +31,21 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        # Deadlines stay on the scheduler rank, including across KV recomputation.
+        self.arrival_ns = perf_counter_ns() if arrival_ns is None else arrival_ns
+        self.first_token_ns = self.last_token_ns = None
+        self.ttft_slo_ns = round(sampling_params.ttft_slo_ms * 1e6) if sampling_params.ttft_slo_ms else None
+        self.itl_slo_ns = round(sampling_params.itl_slo_ms * 1e6) if sampling_params.itl_slo_ms else None
+
+    def slack_ns(self, now_ns):
+        if self.first_token_ns is None:
+            return self.arrival_ns + self.ttft_slo_ns - now_ns if self.ttft_slo_ns is not None else None
+        return self.last_token_ns + self.itl_slo_ns - now_ns if self.itl_slo_ns is not None else None
+
+    def record_token(self, now_ns):
+        if self.first_token_ns is None:
+            self.first_token_ns = now_ns
+        self.last_token_ns = now_ns
 
     def __len__(self):
         return self.num_tokens

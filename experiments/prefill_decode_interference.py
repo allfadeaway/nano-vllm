@@ -19,15 +19,15 @@ B_INPUT = 2048
 INSERT_AFTER = 100
 
 
-def run_case(engine, prompt_a, prompt_b=None):
+def run_case(engine, prompt_a, prompt_b=None, *, itl_slo_ms=None, ttft_slo_ms=None):
     from nanovllm import SamplingParams
     from nanovllm.profiling import RequestMetrics
     from nanovllm.step_profiler import StepProfiler
 
     requests = RequestMetrics()
     steps = StepProfiler(cpu=True, cuda=True)
-    params_a = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=A_OUTPUT)
-    params_b = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=1)
+    params_a = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=A_OUTPUT, itl_slo_ms=itl_slo_ms)
+    params_b = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=1, ttft_slo_ms=ttft_slo_ms)
     engine.request_metrics = requests
     engine.step_profiler = steps
     inserted_at = None
@@ -61,7 +61,9 @@ def run_case(engine, prompt_a, prompt_b=None):
             raise RuntimeError("B did not execute exactly 2048 Prefill tokens")
         times = request_a.token_times_ns
         indices = [i for i in range(len(times) - 1) if times[i] < b.finish_ns and times[i + 1] > b.enqueue_ns]
-        event = {"b_ttft_ms": rows[1]["ttft_ms"], "b_prefill_steps": prefill, "itl_indices": indices}
+        event = {"b_ttft_ms": rows[1]["ttft_ms"], "b_prefill_steps": prefill, "itl_indices": indices,
+                 "a_itl_slo_met": rows[0]["request_itl_slo_met"], "b_ttft_slo_met": rows[1]["ttft_slo_met"],
+                 "window_steps": [s for s in step_rows[inserted_at:] if s["start_ms"] <= rows[1]["finish_ms"]]}
     return rows[0]["itl_ms"], event
 
 
@@ -118,7 +120,8 @@ def main():
         cases = {}
         for inject in (False, True) if repeat % 2 else (True, False):
             torch.manual_seed(seed)
-            cases[inject] = run_case(engine, prompt_a, prompt_b if inject else None)
+            cases[inject] = run_case(engine, prompt_a, prompt_b if inject else None,
+                                     itl_slo_ms=args.itl_slo_ms, ttft_slo_ms=args.ttft_slo_ms)
         if repeat == 0:
             continue
         baseline, _ = cases[False]
