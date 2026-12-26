@@ -1,5 +1,7 @@
 # Benchmark 与 Profiling
 
+单卡逻辑 PD 的交接协议、迁移指标和对照命令见 [PD 分离实验](pd_disaggregation.md)。默认模式仍为 `colocated`。
+
 在 Linux NVIDIA GPU 环境安装 [项目依赖](../pyproject.toml)，准备本地 Qwen3 模型目录。FlashAttention wheel 需要匹配服务器的 Python、PyTorch、CUDA 和 C++ ABI。以下命令使用 Qwen3-0.6B，默认在单 GPU 上运行。
 
 ```bash
