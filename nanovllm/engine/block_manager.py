@@ -91,6 +91,16 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
         seq.num_cached_tokens = num_cached_blocks * self.block_size
 
+    def allocate_import(self, seq: Sequence):
+        # The first generated token has no KV yet. may_append owns the next block.
+        count = (seq.num_cached_tokens + self.block_size - 1) // self.block_size
+        if seq.block_table or not count:
+            raise ValueError("expected an unallocated request with cached tokens")
+        if count > len(self.free_block_ids):
+            raise MemoryError("insufficient KV blocks for handoff")
+        for _ in range(count):
+            seq.block_table.append(self._allocate_block())
+
     def shared_prefix_blocks(self, seq: Sequence, num_cached_blocks: int):
         return sum(self.blocks[block_id].ref_count > 1 for block_id in seq.block_table[:num_cached_blocks])
 
@@ -110,8 +120,8 @@ class BlockManager:
         if len(seq) % self.block_size == 1:
             seq.block_table.append(self._allocate_block())
 
-    def hash_blocks(self, seq: Sequence):
-        start = seq.num_cached_tokens // self.block_size
+    def hash_blocks(self, seq: Sequence, *, imported=False):
+        start = 0 if imported else seq.num_cached_tokens // self.block_size
         end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
         if start == end: return
         h = self.blocks[seq.block_table[start - 1]].hash if start > 0 else -1

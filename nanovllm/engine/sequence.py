@@ -1,4 +1,5 @@
 from copy import copy
+from dataclasses import dataclass
 from enum import Enum, auto
 from itertools import count
 from time import perf_counter_ns
@@ -12,12 +13,27 @@ class SequenceStatus(Enum):
     FINISHED = auto()
 
 
+@dataclass(frozen=True)
+class RequestState:
+    """Logical state after first sampling. Physical block IDs stay at the sender."""
+    seq_id: int
+    token_ids: tuple[int, ...]
+    num_prompt_tokens: int
+    num_cached_tokens: int
+    sampling: SamplingParams
+    arrival_ns: int
+    first_token_ns: int
+    last_token_ns: int
+    num_preemptions: int
+    last_served_step: int
+
+
 class Sequence:
     block_size = 256
     counter = count()
 
-    def __init__(self, token_ids: list[int], sampling_params=SamplingParams(), *, arrival_ns=None):
-        self.seq_id = next(Sequence.counter)
+    def __init__(self, token_ids: list[int], sampling_params=SamplingParams(), *, arrival_ns=None, seq_id=None):
+        self.seq_id = next(Sequence.counter) if seq_id is None else seq_id
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
@@ -37,6 +53,31 @@ class Sequence:
         self.first_token_ns = self.last_token_ns = None
         self.ttft_slo_ns = round(sampling_params.ttft_slo_ms * 1e6) if sampling_params.ttft_slo_ms else None
         self.itl_slo_ns = round(sampling_params.itl_slo_ms * 1e6) if sampling_params.itl_slo_ms else None
+
+    def export_state(self) -> RequestState:
+        if (self.is_finished or self.num_completion_tokens != 1 or self.num_scheduled_tokens
+                or self.num_cached_tokens != len(self) - 1 or self.first_token_ns is None):
+            raise ValueError("handoff requires one sampled token and a fully cached prompt")
+        sampling = SamplingParams(
+            temperature=self.temperature, max_tokens=self.max_tokens, ignore_eos=self.ignore_eos,
+            ttft_slo_ms=self.ttft_slo_ns / 1e6 if self.ttft_slo_ns is not None else None,
+            itl_slo_ms=self.itl_slo_ns / 1e6 if self.itl_slo_ns is not None else None)
+        return RequestState(self.seq_id, tuple(self.token_ids), self.num_prompt_tokens, self.num_cached_tokens,
+                            sampling, self.arrival_ns, self.first_token_ns, self.last_token_ns,
+                            self.num_preemptions, self.last_served_step)
+
+    @classmethod
+    def from_state(cls, state: RequestState):
+        if not (0 < state.num_cached_tokens == state.num_prompt_tokens == len(state.token_ids) - 1):
+            raise ValueError("invalid prompt length or KV progress")
+        seq = cls(list(state.token_ids), state.sampling, arrival_ns=state.arrival_ns, seq_id=state.seq_id)
+        seq.num_prompt_tokens = state.num_prompt_tokens
+        seq.num_cached_tokens = state.num_cached_tokens
+        seq.first_token_ns, seq.last_token_ns = state.first_token_ns, state.last_token_ns
+        seq.num_preemptions, seq.last_served_step = state.num_preemptions, state.last_served_step
+        seq.is_prefill = False
+        seq.status = SequenceStatus.RUNNING
+        return seq
 
     def slack_ns(self, now_ns):
         if self.first_token_ns is None:
