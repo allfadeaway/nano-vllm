@@ -26,11 +26,14 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.step_stats = None
+        self.pd = None
 
     def is_finished(self):
-        return not self.waiting and not self.running
+        return not self.waiting and not self.running and not (self.pd and self.pd.prefill.pending)
 
     def add(self, seq: Sequence):
+        if self.pd is not None:
+            self.pd.check_capacity(seq)
         seq.last_served_step = self.step_index
         self.waiting.append(seq)
 
@@ -125,6 +128,9 @@ class Scheduler:
         self.estimator.observe(execution, budget, self.decode_count, elapsed)
 
     def schedule(self) -> tuple[list[Sequence], str]:
+        if self.pd and self.pd.prefill.pending:
+            # A failed copy can be retried without another forward or sampling.
+            self.pd.handoff()
         seq_limit = min(self.max_num_seqs, self.max_num_batched_tokens)
         return self.schedule_mixed(seq_limit)
 
@@ -173,6 +179,8 @@ class Scheduler:
 
     def schedule_prefill(self, token_budget, seq_budget):
         scheduled_seqs = []
+        if self.pd is not None:
+            seq_budget = self.pd.prefill_limit(self.waiting, seq_budget)
         token_budget = min(token_budget, self.max_prefill_tokens_per_step)
         reserved_blocks = sum(len(seq.block_table) < seq.num_blocks or len(seq) % self.block_size == 0
                               for seq in self.running)
@@ -257,12 +265,17 @@ class Scheduler:
             if seq.is_prefill:
                 assert self.waiting[0] is seq
                 self.waiting.popleft()
-                seq.status = SequenceStatus.RUNNING
-                self.running.append(seq)
             seq.append_token(token_id)
             if self.step_stats is not None:
                 self.step_stats["output_tokens"] += 1
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
-                self.running.remove(seq)
+                if not seq.is_prefill:
+                    self.running.remove(seq)
+            elif seq.is_prefill:
+                if self.pd is None:
+                    seq.status = SequenceStatus.RUNNING
+                    self.running.append(seq)
+                else:
+                    self.pd.prefill.pending.append(seq)

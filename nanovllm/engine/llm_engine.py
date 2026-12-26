@@ -35,6 +35,9 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
+        if config.serving_mode == "pd_local":
+            from nanovllm.engine.pd_coordinator import PDCoordinator
+            self.scheduler.pd = PDCoordinator(self.scheduler, self.model_runner.kv_cache)
         atexit.register(self.exit)
 
     def exit(self):
@@ -110,6 +113,9 @@ class LLMEngine:
                 seq.record_token(now_ns)
         if self.request_metrics is not None:
             self.request_metrics.observe(seqs, now_ns)
+        if self.scheduler.pd is not None:
+            # First token is ready before the move. Its transfer belongs to first ITL.
+            self.scheduler.pd.handoff(profiler)
         if profiler is not None:
             self._sample_scheduler_state(profiler.current, "after_postprocess")
             for boundary in ("before_schedule", "after_schedule", "after_postprocess"):

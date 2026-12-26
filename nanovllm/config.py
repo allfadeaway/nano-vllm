@@ -19,6 +19,7 @@ class Config:
     num_kvcache_blocks: int = -1
     profile_nvtx: bool = False
     prefill_mode: str = "mixed"
+    serving_mode: str = "colocated"
     prefill_graph: bool = True
     prefill_budgets: tuple[int, ...] = ()
     scheduling_policy: str = "static"
@@ -37,6 +38,10 @@ class Config:
             raise ValueError("batch token and sequence limits must be positive")
         if self.prefill_mode != "mixed":
             raise ValueError("only mixed scheduling is supported")
+        if self.serving_mode not in ("colocated", "pd_local"):
+            raise ValueError("serving_mode must be colocated or pd_local")
+        if self.serving_mode == "pd_local" and self.tensor_parallel_size != 1:
+            raise ValueError("pd_local requires tensor_parallel_size=1")
         if self.scheduling_policy not in ("static", "dynamic", "dynamic_priority"):
             raise ValueError("scheduling_policy must be static, dynamic or dynamic_priority")
         if self.max_prefill_skips < 1 or not isfinite(self.safety_margin_ms) or self.safety_margin_ms < 0:
