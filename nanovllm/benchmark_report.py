@@ -46,6 +46,7 @@ def metadata(args, engine):
         "kv_block_size": config.kvcache_block_size,
         "kv_total_blocks": config.num_kvcache_blocks,
         "prefill_mode": config.prefill_mode,
+        "serving_mode": config.serving_mode,
         "scheduling_policy": config.scheduling_policy,
         "prefill_budgets": config.prefill_budgets,
         "prefill_graph_capacities": [g.capacity for g in engine.model_runner.prefill_graphs],
@@ -72,6 +73,8 @@ def summarize_steps(rows, duration_ns=None):
                   decode_reorders=sum(row.get("decode_reordered", False) for row in rows),
                   aged_served=sum(row.get("aged_served", 0) for row in rows),
                   prediction_error_ms=distribution(row.get("prediction_error_ms") for row in rows))
+    for key in ("handoff_count", "kv_transfer_tokens", "kv_transfer_blocks", "kv_transfer_bytes"):
+        result[key] = sum(row.get(key, 0) for row in rows)
     for phase in ("prefill", "decode", "mixed"):
         batch = [row for row in rows if row["phase"] == phase]
         timing_keys = sorted({key for row in batch for key in row if key.endswith(("_host_ms", "_gpu_ms"))})

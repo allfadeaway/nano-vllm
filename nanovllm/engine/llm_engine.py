@@ -115,7 +115,7 @@ class LLMEngine:
             self.request_metrics.observe(seqs, now_ns)
         if self.scheduler.pd is not None:
             # First token is ready before the move. Its transfer belongs to first ITL.
-            self.scheduler.pd.handoff(profiler)
+            self.scheduler.pd.handoff(profiler, self.request_metrics)
         if profiler is not None:
             self._sample_scheduler_state(profiler.current, "after_postprocess")
             for boundary in ("before_schedule", "after_schedule", "after_postprocess"):

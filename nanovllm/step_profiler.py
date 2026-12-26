@@ -40,7 +40,8 @@ class StepProfiler:
                 yield
         finally:
             if self.cpu:
-                self.current[f"{name}_host_ms"] = milliseconds(perf_counter_ns() - host_start)
+                key = f"{name}_host_ms"
+                self.current[key] = self.current.get(key, 0) + milliseconds(perf_counter_ns() - host_start)
             if use_events:
                 end.record()
                 self.pending.append((self.current, f"{name}_gpu_ms", start, end))
@@ -76,7 +77,7 @@ class StepProfiler:
                 return
             last_end.synchronize()
         for row, key, start, end in self.pending:
-            row[key] = start.elapsed_time(end)
+            row[key] = row.get(key, 0) + start.elapsed_time(end)
             self.events.extend((start, end))
         self.pending.clear()
 

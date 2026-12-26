@@ -19,6 +19,8 @@ class RequestTiming:
     itl_slo_ns: int | None = None
     token_times_ns: list[int] = field(default_factory=list)
     finish_ns: int | None = None
+    kv_transfer_bytes: int = 0
+    handoff_wait_ms: float | None = None
 
     def row(self, origin_ns):
         times = self.token_times_ns
@@ -38,6 +40,9 @@ class RequestTiming:
             "admission_delay_ms": milliseconds(self.enqueue_ns - self.arrival_ns),
             "finish_ms": milliseconds(self.finish_ns - origin_ns) if self.finish_ns is not None else None,
             "ttft_ms": milliseconds(times[0] - self.arrival_ns) if count else None,
+            "first_itl_ms": milliseconds(gaps[0]) if gaps else None,
+            "kv_transfer_bytes": self.kv_transfer_bytes,
+            "handoff_wait_ms": self.handoff_wait_ms,
             "tpot_ms": milliseconds(times[-1] - times[0]) / (count - 1) if count > 1 else None,
             "itl_ms": [milliseconds(gap) for gap in gaps],
             "ttft_slo_ms": milliseconds(self.ttft_slo_ns) if self.ttft_slo_ns else None,
@@ -101,7 +106,7 @@ def summarize_requests(rows, duration_ns):
         "output_tokens_per_s": output_tokens / seconds if seconds > 0 else None,
         "requests_per_s": completed / seconds if seconds > 0 else None,
     }
-    for metric in ("ttft_ms", "tpot_ms", "e2e_ms", "admission_delay_ms"):
+    for metric in ("ttft_ms", "first_itl_ms", "tpot_ms", "e2e_ms", "admission_delay_ms", "handoff_wait_ms"):
         summary[metric] = distribution(row[metric] for row in rows)
     summary["itl_ms"] = distribution(interval for row in rows for interval in row["itl_ms"])
     for key in ("ttft", "request_itl", "request"):

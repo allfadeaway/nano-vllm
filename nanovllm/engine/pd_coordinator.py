@@ -1,6 +1,7 @@
 """Single-stream ownership transfer around the existing Mixed Scheduler."""
 
 from collections import deque
+from time import perf_counter_ns
 
 from nanovllm.engine.kv_transfer import KVTransfer
 from nanovllm.engine.sequence import Sequence
@@ -67,15 +68,25 @@ class PDCoordinator:
                 return i
         return limit
 
-    def handoff(self, profiler=None):
+    def handoff(self, profiler=None, metrics=None):
         while self.prefill.pending:
+            start = perf_counter_ns() if metrics is not None else None
             state, src_blocks = self.prefill.export_request()
             dst = self.decode.prepare(state)
             try:
-                self.transfer.copy(src_blocks, dst.block_table, state.num_cached_tokens, profiler)
+                size = self.transfer.copy(src_blocks, dst.block_table, state.num_cached_tokens, profiler)
                 self.decode.commit(dst)
             except Exception:
                 self.decode.blocks.deallocate(dst)
                 raise
             # All later reads and page reuse are ordered on this same CUDA stream.
             self.prefill.release()
+            if metrics is not None and state.seq_id in metrics.requests:
+                timing = metrics.requests[state.seq_id]
+                timing.kv_transfer_bytes = size
+                timing.handoff_wait_ms = (start - state.first_token_ns) / 1e6
+            if profiler is not None:
+                row = profiler.current
+                for key, value in (("handoff_count", 1), ("kv_transfer_tokens", state.num_cached_tokens),
+                                   ("kv_transfer_blocks", len(dst.block_table)), ("kv_transfer_bytes", size)):
+                    row[key] = row.get(key, 0) + value

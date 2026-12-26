@@ -16,6 +16,7 @@ WORKLOADS = {
 
 
 def add_prefill_arguments(parser):
+    parser.add_argument("--serving-mode", choices=("colocated", "pd_local"), default="colocated")
     parser.add_argument("--scheduling-policy", choices=("static", "dynamic", "dynamic_priority"), default="static")
     parser.add_argument("--latency-profile", nargs="+", default=[], help="calibration benchmark JSON files")
     parser.add_argument("--safety-margin-ms", type=float, default=0.5)
@@ -32,7 +33,7 @@ def add_prefill_arguments(parser):
 
 
 def prefill_options(args):
-    return {"prefill_mode": args.prefill_mode, "prefill_graph": args.prefill_graph,
+    return {"serving_mode": args.serving_mode, "prefill_mode": args.prefill_mode, "prefill_graph": args.prefill_graph,
             "scheduling_policy": args.scheduling_policy, "latency_profiles": tuple(args.latency_profile),
             "safety_margin_ms": args.safety_margin_ms, "max_prefill_skips": args.max_prefill_skips,
             "priority_aging_steps": args.priority_aging_steps,

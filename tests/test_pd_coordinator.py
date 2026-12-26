@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -7,6 +7,7 @@ from nanovllm.engine.pd_coordinator import PDCoordinator
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.kv_transfer import LocalKVTransferBackend
 from nanovllm.sampling_params import SamplingParams
+from nanovllm.step_profiler import StepProfiler
 from test_priority import scheduler
 
 
@@ -34,6 +35,21 @@ def advance(s, token=4):
 
 
 class CoordinatorTest(unittest.TestCase):
+    def test_repeated_spans_accumulate(self):
+        p = StepProfiler(cpu=True)
+        row = p.begin()
+        with patch("nanovllm.step_profiler.perf_counter_ns", side_effect=[0, 1000000, 2000000, 5000000]):
+            for _ in range(2):
+                with p.span("kv_transfer"):
+                    pass
+        self.assertEqual(row["kv_transfer_host_ms"], 4)
+        for ms in (2, 5):
+            event = Mock()
+            event.elapsed_time.return_value = ms
+            p.pending.append((row, "kv_transfer_gpu_ms", event, Mock()))
+        p.end()
+        self.assertEqual(p.rows(0)[0]["kv_transfer_gpu_ms"], 7)
+
     def test_mixed_multiple_and_partial(self):
         s = local()
         a = submit(s, 513)

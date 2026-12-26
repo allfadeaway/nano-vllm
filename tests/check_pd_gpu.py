@@ -34,7 +34,7 @@ def run(engine, prompts, chunk, pd):
         s.pd.transfer.copy = checked_copy
 
     metrics = engine.request_metrics = RequestMetrics()
-    profiler = engine.step_profiler = StepProfiler()
+    profiler = engine.step_profiler = StepProfiler(cpu=True, cuda=True)
     logits, samples, finished = {}, [], {}
     ids = {}
     for i, prompt in enumerate(prompts):
@@ -68,11 +68,19 @@ def run(engine, prompts, chunk, pd):
     assert finished == {i: [42 + i + 10*j for j in range(5)] for i in range(len(prompts))}
     assert all(len(r.token_times_ns) == 5 for r in metrics.requests.values())
     assert not s.block_manager.used_block_ids
-    steps = profiler.steps
+    steps = profiler.rows(0)
     execution = "eager" if engine.config.enforce_eager else "cuda_graph"
     assert all(t["execution"] == execution for t in steps)
     if pd:
         assert moved == list(map(len, prompts))
+        assert sum(t.get("handoff_count", 0) for t in steps) == len(moved)
+        assert sum(t.get("kv_transfer_bytes", 0) for t in steps) == sum(moved) * s.pd.transfer.token_bytes
+        for request, n in zip(metrics.requests.values(), moved, strict=True):
+            assert request.kv_transfer_bytes == n * s.pd.transfer.token_bytes
+        for stage in ("export", "transfer", "import"):
+            assert sum(t.get(f"kv_{stage}_gpu_ms", 0) for t in steps) > 0
+    else:
+        assert not any(t.get("handoff_count") for t in steps)
     return logits, [(t["phase"], t["input_tokens"], t["batch_size"]) for t in steps]
 
 
